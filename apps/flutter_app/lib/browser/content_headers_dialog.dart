@@ -64,8 +64,8 @@ class _ContentHeadersDialogState extends State<ContentHeadersDialog> {
     }
     if (name == 'Expires') {
       try {
-        HttpDate.parse(value);
-      } on FormatException {
+        HttpDate.parse(value.trim());
+      } on HttpException {
         return 'Enter an HTTP date, for example Wed, 21 Oct 2026 07:28:00 GMT.';
       }
     }

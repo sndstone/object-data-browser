@@ -97,6 +97,41 @@ void main() {
     expect(saved, {'Content-Type': 'application/json', 'Cache-Control': ''});
   });
 
+  testWidgets('invalid Expires input blocks saving until corrected',
+      (tester) async {
+    Map<String, String>? saved;
+    await tester.pumpWidget(_dialog(ContentHeadersDialog(
+      headers: const {},
+      azure: false,
+      onSave: (value) async => saved = value,
+    )));
+    await tester.tap(find.text('Open editor'));
+    await tester.pumpAndSettle();
+    final expiresMode = find.text('Keep').last;
+    await tester.ensureVisible(expiresMode);
+    await tester.tap(expiresMode);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Set value'));
+    await tester.pumpAndSettle();
+
+    final expires = find.widgetWithText(TextField, 'Expires value');
+    final apply = find.widgetWithText(FilledButton, 'Apply changes');
+    await tester.ensureVisible(expires);
+    await tester.enterText(expires, 'Wed, 21 Oct');
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.textContaining('Enter an HTTP date'), findsOneWidget);
+    expect(tester.widget<FilledButton>(apply).onPressed, isNull);
+
+    const date = 'Wed, 21 Oct 2026 07:28:00 GMT';
+    await tester.enterText(expires, ' $date ');
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(apply).onPressed, isNotNull);
+    await tester.tap(apply);
+    await tester.pumpAndSettle();
+    expect(saved, {'Expires': date});
+  });
+
   testWidgets('inspector pages two hidden tabs and shows all when they fit',
       (tester) async {
     Widget tabs(double width) => MaterialApp(
