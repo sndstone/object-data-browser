@@ -20,13 +20,16 @@ enum ConformanceSeverity { required, informational }
 enum ConformanceStatus {
   pass('Pass'),
   fail('Fail'),
-  warn('Deviation'),
+  warn('Pass with variance'),
+  rejected('Unsupported / rejected'),
   unsupported('Unsupported'),
   skipped('Skipped'),
   error('Error');
 
   const ConformanceStatus(this.label);
   final String label;
+  bool get isLoss =>
+      this == fail || this == rejected || this == error;
 }
 
 /// One compared value. A failed expectation is a mismatch.
@@ -258,6 +261,7 @@ class ConformanceConfig {
     this.includeSseKms = true,
     this.kmsKeyId = '',
     this.retainBucketsOnFailure = false,
+    this.additionalListLimits = const [],
   });
 
   factory ConformanceConfig.fromJson(Map<String, Object?> json) =>
@@ -273,6 +277,10 @@ class ConformanceConfig {
         includeSseKms: json['includeSseKms'] != false,
         kmsKeyId: '${json['kmsKeyId'] ?? ''}',
         retainBucketsOnFailure: json['retainBucketsOnFailure'] == true,
+        additionalListLimits: [
+          for (final item in (json['additionalListLimits'] as List?) ?? const [])
+            if (item is int && item >= 0 && item <= 1000) item,
+        ].take(5).toList(),
       );
 
   /// Lower-case letters, digits and hyphens; buckets are
@@ -290,6 +298,16 @@ class ConformanceConfig {
   final bool includeSseKms;
   final String kmsKeyId;
   final bool retainBucketsOnFailure;
+  final List<int> additionalListLimits;
+
+  static List<int>? parseListLimits(String value) {
+    if (value.trim().isEmpty) return const [];
+    final inputs = value.split(',').map((part) => int.tryParse(part.trim())).toList();
+    if (inputs.length > 5 || inputs.any((limit) => limit == null || limit < 0 || limit > 1000)) {
+      return null;
+    }
+    return inputs.cast<int>().toSet().toList();
+  }
 
   static final RegExp _basePattern = RegExp(r'^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$');
 
@@ -311,6 +329,7 @@ class ConformanceConfig {
     bool? includeSseKms,
     String? kmsKeyId,
     bool? retainBucketsOnFailure,
+    List<int>? additionalListLimits,
   }) =>
       ConformanceConfig(
         baseBucketName: baseBucketName ?? this.baseBucketName,
@@ -323,6 +342,7 @@ class ConformanceConfig {
         kmsKeyId: kmsKeyId ?? this.kmsKeyId,
         retainBucketsOnFailure:
             retainBucketsOnFailure ?? this.retainBucketsOnFailure,
+        additionalListLimits: additionalListLimits ?? this.additionalListLimits,
       );
 
   Map<String, Object?> toJson() => {
@@ -334,6 +354,8 @@ class ConformanceConfig {
         'includeSseKms': includeSseKms,
         'kmsKeyId': kmsKeyId,
         'retainBucketsOnFailure': retainBucketsOnFailure,
+        if (additionalListLimits.isNotEmpty)
+          'additionalListLimits': additionalListLimits,
       };
 }
 

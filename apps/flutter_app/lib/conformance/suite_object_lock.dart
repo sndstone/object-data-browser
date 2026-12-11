@@ -38,7 +38,7 @@ extension _ObjectLock on S3ConformanceSuite {
       c.equals('ObjectLockConfiguration.Rule', null, o.field('ObjectLockConfiguration.Rule'));
     });
     _lockReady = lockConfig.status == ConformanceStatus.pass || lockConfig.status == ConformanceStatus.warn;
-    if (!_lockReady || versioning.status == ConformanceStatus.fail) {
+    if (!_lockReady || versioning.status.isLoss) {
       _run.note = 'Object Lock was not active on bucket 2; protected writes were skipped.';
       return;
     }
@@ -87,7 +87,7 @@ extension _ObjectLock on S3ConformanceSuite {
         'ObjectLockMode': 'GOVERNANCE',
         'ObjectLockRetainUntilDate': until,
       }, body: S3OpBody.text('x'));
-      c.status(o, 400, code: 'InvalidRequest', informationalCode: true,
+      c.status(o, 400, code: 'InvalidRequest',
           explanation: 'AWS requires Content-MD5 or an x-amz-checksum header when Object Lock headers are present.');
       c.status(await c.call('HeadObject', {'Bucket': _lockBucket, 'Key': 'lock/no-integrity.txt'}), 404,
           explanation: 'The rejected write must not create the object.');
@@ -359,7 +359,7 @@ extension _ObjectLock on S3ConformanceSuite {
       c.status(await c.call('PutObjectLegalHold', {'Bucket': _stdBucket, 'Key': key, 'LegalHold': {'Status': 'ON'}}), 400,
           code: 'InvalidRequest');
       c.status(await c.call('GetObjectRetention', {'Bucket': _stdBucket, 'Key': key}), 400,
-          code: 'InvalidRequest', informationalCode: true);
+          code: 'InvalidRequest');
       final put = await c.call('PutObject', {
         'Bucket': _stdBucket,
         'Key': 'p3/no-lock-put.txt',

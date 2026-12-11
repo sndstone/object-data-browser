@@ -21,7 +21,8 @@ extension _BucketConfig on S3ConformanceSuite {
         title: 'Bucket CORS: absent, put, get, delete',
         spec: 'GetBucketCors without rules: 404 NoSuchCORSConfiguration; PutBucketCors: 200; GetBucketCors returns the rule; DeleteBucketCors: 204.',
         body: (c) async {
-      c.status(await c.call('GetBucketCors', _b), 404, code: 'NoSuchCORSConfiguration');
+      final before = await c.call('GetBucketCors', _b);
+      c.status(before, 404, code: 'NoSuchCORSConfiguration');
       final rule = {
         'ID': 'conformance-rule',
         'AllowedHeaders': ['*'],
@@ -30,11 +31,13 @@ extension _BucketConfig on S3ConformanceSuite {
         'ExposeHeaders': ['ETag'],
         'MaxAgeSeconds': 300,
       };
-      c.success(await c.call('PutBucketCors', {..._b, 'CORSConfiguration': {'CORSRules': [rule]}}), preferred: 200);
+      final put = await c.call('PutBucketCors', {..._b, 'CORSConfiguration': {'CORSRules': [rule]}});
+      c.success(put, preferred: 200);
       final got = await c.call('GetBucketCors', _b);
       c.status(got, 200);
       final rules = got.list('CORSRules');
-      c.equals('CORSRules count', 1, rules.length);
+      c.effect(put, 'CORSRules count', 1, rules.length,
+          withoutInput: before.list('CORSRules').length);
       if (rules.isNotEmpty) {
         for (final field in ['AllowedHeaders', 'AllowedMethods', 'AllowedOrigins', 'ExposeHeaders', 'MaxAgeSeconds']) {
           c.equals('CORSRules[0].$field', rule[field], rules.first[field]);
@@ -49,18 +52,21 @@ extension _BucketConfig on S3ConformanceSuite {
         title: 'Bucket lifecycle: absent, put, get, delete',
         spec: 'GetBucketLifecycleConfiguration without rules: 404 NoSuchLifecycleConfiguration; Put: 200; Get returns the rule; DeleteBucketLifecycle: 204.',
         body: (c) async {
-      c.status(await c.call('GetBucketLifecycleConfiguration', _b), 404, code: 'NoSuchLifecycleConfiguration');
+      final before = await c.call('GetBucketLifecycleConfiguration', _b);
+      c.status(before, 404, code: 'NoSuchLifecycleConfiguration');
       final rule = {
         'ID': 'conformance-expire',
         'Status': 'Disabled',
         'Filter': {'Prefix': 'p1/lifecycle/'},
         'Expiration': {'Days': 30},
       };
-      c.success(await c.call('PutBucketLifecycleConfiguration', {..._b, 'LifecycleConfiguration': {'Rules': [rule]}}), preferred: 200);
+      final put = await c.call('PutBucketLifecycleConfiguration', {..._b, 'LifecycleConfiguration': {'Rules': [rule]}});
+      c.success(put, preferred: 200);
       final got = await c.call('GetBucketLifecycleConfiguration', _b);
       c.status(got, 200);
       final rules = got.list('Rules');
-      c.equals('Rules count', 1, rules.length);
+      c.effect(put, 'Rules count', 1, rules.length,
+          withoutInput: before.list('Rules').length);
       if (rules.isNotEmpty) {
         c.equals('Rules[0].ID', 'conformance-expire', rules.first['ID']);
         c.equals('Rules[0].Status', 'Disabled', rules.first['Status']);
@@ -101,14 +107,9 @@ extension _BucketConfig on S3ConformanceSuite {
       c.equals('Statement[0].Effect', 'Deny', statement?['Effect']);
       final action = statement?['Action'];
       c.equals('Statement[0].Action', 's3:GetObject', action is List && action.length == 1 ? action.first : action);
-      final status = await c.call('GetBucketPolicyStatus', _b, notImplementedIsUnsupported: false);
-      if (status.httpStatus == 501 || status.errorCode == 'NotImplemented') {
-        c.note('GetBucketPolicyStatus is not implemented by the endpoint.');
-        c.status(status, 200, informational: true);
-      } else {
-        c.status(status, 200, informational: true);
-        c.equals('PolicyStatus.IsPublic', false, status.field('PolicyStatus.IsPublic'), informational: true);
-      }
+      final status = await c.call('GetBucketPolicyStatus', _b);
+      c.status(status, 200);
+      c.equals('PolicyStatus.IsPublic', false, status.field('PolicyStatus.IsPublic'));
       c.status(await c.call('DeleteBucketPolicy', _b), 204);
       c.status(await c.call('GetBucketPolicy', _b), 404, code: 'NoSuchBucketPolicy');
     });

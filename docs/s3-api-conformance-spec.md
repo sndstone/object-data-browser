@@ -92,6 +92,7 @@ contract.
 | SSE-C checks | on | Runs only on HTTPS or loopback endpoints; otherwise skipped. Keys are throwaway and never stored. |
 | SSE-KMS check | on | Informational; a KMS key ID may be given. |
 | Keep buckets when checks fail | off | Off: buckets are always emptied and deleted. On: locks and uploads are released but the buckets stay for inspection. |
+| Additional max-keys values | empty | Up to five listing limits from 0 to 1,000. The suite also tests zero, one, pagination, and limits just below, equal to, and above the fixture size. |
 
 **Stop and clean up** stops after the in-flight call and still runs teardown.
 **Stop without cleanup** skips teardown after confirmation and reports the
@@ -127,8 +128,8 @@ dart run tool/s3_conformance.dart \
 The profile file is an engine profile (`endpointType`, `endpointUrl`,
 `region`, `accessKey`, `secretKey`, `pathStyle`, `caBundlePath`, ...). The
 credentials are passed to the engine process only; they are never printed or
-written to the reports. Flags: `--no-lock`, `--no-compliance`, `--no-ssec`,
-`--retain`.
+written to the reports. Flags include `--no-lock`, `--no-compliance`,
+`--no-ssec`, `--retain`, and `--max-keys 8,25`.
 
 ## Staged bucket lifecycle
 
@@ -227,9 +228,10 @@ and the first errors.
 | Status | Meaning |
 | --- | --- |
 | Pass | Every expectation held. |
-| Fail | A required check had at least one mismatch that is not informational. |
-| Deviation | An informational check had a mismatch, or a required check had only informational mismatches (for example an exact 2xx code or an error code where only the status is normative). |
-| Unsupported | The endpoint returned `501 NotImplemented`, or the engine does not implement the operation (or lacks an optional SDK dependency). |
+| Fail | A functional expectation failed. An optional check can still fail when it runs. |
+| Pass with variance | The functional expectations held. Only explicitly minor details varied, such as a different successful 2xx code. |
+| Unsupported / rejected | The endpoint rejected the operation as unimplemented or accepted a request and ignored its input. Both count as compatibility losses. |
+| Unsupported | The SDK engine lacks the operation or an optional SDK dependency. |
 | Skipped | A prerequisite check did not pass, or the option is off. |
 | Error | Transport failure or a harness error. |
 
@@ -238,6 +240,12 @@ provide, and **informational** for endpoint-optional features (acceleration,
 analytics, inventory, intelligent tiering, request payment, logging, website,
 notification, replication, SSE-KMS, SSE-C), for AWS legacy behaviours, and for
 details the AWS documentation states inconsistently.
+
+The request-effect checks compare a request with and without the input. They
+cover listing limits and rolled-up prefixes, `FetchOwner`, the expected
+bucket-owner header, conditional and range requests, checksum validation, and
+GetObject response overrides. The response override checks also verify that
+the new header did not change the stored metadata and that the body is intact.
 
 Every check records the calls it made (operation, outcome, HTTP status, S3
 error code, latency in ms, attempts) and every comparison as

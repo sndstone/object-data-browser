@@ -21,14 +21,15 @@ abstract final class ConformanceExport {
     out
       ..writeln('## Summary')
       ..writeln()
-      ..writeln('| Engine | SDK | Pass | Fail | Deviation | Unsupported | Skipped | Error | Calls | Mean call ms | Teardown |')
-      ..writeln('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
+      ..writeln('| Engine | SDK | Pass | Fail | Variance | Rejected | Unsupported | Skipped | Error | Calls | Mean call ms | Teardown |')
+      ..writeln('| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
     for (final engine in report.engines) {
       final counts = engine.counts;
       final mean = engine.callCount == 0 ? 0 : engine.totalCallLatencyMs / engine.callCount;
       final teardown = engine.teardown;
       out.writeln('| ${engine.engineId} | ${_cell(engine.sdk)} | ${counts[ConformanceStatus.pass]} | '
           '${counts[ConformanceStatus.fail]} | ${counts[ConformanceStatus.warn]} | '
+          '${counts[ConformanceStatus.rejected]} | '
           '${counts[ConformanceStatus.unsupported]} | ${counts[ConformanceStatus.skipped]} | '
           '${counts[ConformanceStatus.error]} | ${engine.callCount} | ${mean.toStringAsFixed(1)} | '
           '${teardown == null ? 'not run' : teardown.clean ? 'clean' : 'see notes'} |');
@@ -168,9 +169,9 @@ abstract final class ConformanceExport {
       ..writeln('## Engine summary')
       ..writeln()
       ..writeln(
-          '| Engine | SDK | Phase 1 gate | Pass | Fail | Deviation | Unsupported | Skipped | Error | Calls | Mean ms | p50 ms | p95 ms | Teardown |')
+          '| Engine | SDK | Phase 1 gate | Pass | Fail | Variance | Rejected | Unsupported | Skipped | Error | Calls | Mean ms | p50 ms | p95 ms | Teardown |')
       ..writeln(
-          '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
+          '| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |');
     for (final engine in report.engines) {
       final counts = engine.counts;
       final p50 = engine.percentileCallLatencyMs(50);
@@ -183,7 +184,7 @@ abstract final class ConformanceExport {
       final teardown = engine.teardown;
       out.writeln('| ${engine.engineId} | ${_cell(engine.sdk)} | $gate | '
           '${counts[ConformanceStatus.pass]} | ${counts[ConformanceStatus.fail]} | '
-          '${counts[ConformanceStatus.warn]} | ${counts[ConformanceStatus.unsupported]} | '
+          '${counts[ConformanceStatus.warn]} | ${counts[ConformanceStatus.rejected]} | ${counts[ConformanceStatus.unsupported]} | '
           '${counts[ConformanceStatus.skipped]} | ${counts[ConformanceStatus.error]} | '
           '${engine.callCount} | ${engine.meanCallLatencyMs.toStringAsFixed(1)} | '
           '${p50 == null ? '—' : p50.toStringAsFixed(1)} | '

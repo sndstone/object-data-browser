@@ -53,9 +53,9 @@ reject keep-both publication safely instead of overwriting existing data.
 
 A `cancelTransfer` response with status `cancelling` acknowledges the request;
 the original transfer's terminal response confirms worker cleanup. Python and
-Java use this distinction. Go and Rust still do not advertise interactive
-transfer controls. Cancellation of a multi-file parent stops queued files even
-when its active engine cannot interrupt the current file.
+Java also support pause and resume. Go, Rust, and raw Rust support cancellation
+without pause or resume. Cancellation of a multi-file parent stops queued
+files. A write already being committed can still finish.
 
 Engines advertising interactive transfer controls must register a job before
 emitting its first `transferProgress` event, so that the event's job ID is
@@ -625,7 +625,7 @@ result. RPC errors are reserved for an operation the engine does not implement
 | `UploadPartCopy` | `CopyPartResult{ETag, LastModified}` |
 | `GetObjectAttributes` | `ETag`, `ObjectSize`, `StorageClass`, `Checksum{ChecksumCRC32, ChecksumCRC32C, ChecksumSHA1, ChecksumSHA256, ChecksumType}`, `ObjectParts{TotalPartsCount}` |
 | `ListObjects` | `IsTruncated`, `Marker`, `NextMarker`, `Prefix`, `Delimiter`, `MaxKeys`, `EncodingType`, `Contents[{Key, ETag, Size, LastModified, StorageClass}]`, `CommonPrefixes[{Prefix}]` |
-| `ListObjectsV2` | `IsTruncated`, `KeyCount`, `MaxKeys`, `Prefix`, `Delimiter`, `StartAfter`, `EncodingType`, `ContinuationToken`, `NextContinuationToken`, `Contents[{Key, ETag, Size, LastModified, StorageClass}]`, `CommonPrefixes[{Prefix}]` |
+| `ListObjectsV2` | `IsTruncated`, `KeyCount`, `MaxKeys`, `Prefix`, `Delimiter`, `StartAfter`, `EncodingType`, `ContinuationToken`, `NextContinuationToken`, `Contents[{Key, ETag, Size, LastModified, StorageClass, Owner{ID}}]`, `CommonPrefixes[{Prefix}]` |
 | `ListObjectVersions` | `IsTruncated`, `KeyMarker`, `VersionIdMarker`, `NextKeyMarker`, `NextVersionIdMarker`, `Prefix`, `Delimiter`, `MaxKeys`, `EncodingType`, `Versions[{Key, VersionId, IsLatest, ETag, Size, LastModified}]`, `DeleteMarkers[{Key, VersionId, IsLatest, LastModified}]`, `CommonPrefixes[{Prefix}]` |
 | `DeleteObjects` | `Deleted[{Key, VersionId, DeleteMarker, DeleteMarkerVersionId}]`, `Errors[{Key, VersionId, Code, Message}]` |
 | `CreateMultipartUpload` | `Bucket`, `Key`, `UploadId` |
@@ -665,13 +665,13 @@ these; a generic engine may accept more.
 | `PutBucketIntelligentTieringConfiguration` | `Bucket`, `Id`, `IntelligentTieringConfiguration{Id, Status, Tierings[{Days, AccessTier}]}` |
 | `PutObjectLockConfiguration` | `Bucket`, `ObjectLockConfiguration{ObjectLockEnabled, Rule{DefaultRetention{Mode, Days}}}` (`Rule` optional) |
 | `PutObject` | `Bucket`, `Key`, `ContentType`, `ContentDisposition`, `ContentEncoding`, `ContentLanguage`, `CacheControl`, `Metadata{}`, `ContentMD5`, `ChecksumAlgorithm`, `ChecksumCRC32`, `ChecksumCRC32C`, `ChecksumSHA1`, `ChecksumSHA256`, `IfMatch`, `IfNoneMatch`, `Tagging` (query string), `StorageClass`, `ServerSideEncryption`, `SSEKMSKeyId`, `ObjectLockMode`, `ObjectLockRetainUntilDate`, `ObjectLockLegalHoldStatus`; body |
-| `GetObject`, `HeadObject` | `Bucket`, `Key`, `VersionId`, `Range`, `PartNumber`, `IfMatch`, `IfNoneMatch`, `IfModifiedSince`, `IfUnmodifiedSince`, `ChecksumMode` |
+| `GetObject`, `HeadObject` | `Bucket`, `Key`, `VersionId`, `Range`, `PartNumber`, `IfMatch`, `IfNoneMatch`, `IfModifiedSince`, `IfUnmodifiedSince`, `ChecksumMode`, `ExpectedBucketOwner`. `GetObject` also accepts `ResponseCacheControl`, `ResponseContentDisposition`, `ResponseContentEncoding`, `ResponseContentLanguage`, `ResponseContentType`, `ResponseExpires`. |
 | `DeleteObject` | `Bucket`, `Key`, `VersionId`, `BypassGovernanceRetention` |
 | `DeleteObjects` | `Bucket`, `Delete{Objects[{Key, VersionId}], Quiet}`, `BypassGovernanceRetention` |
 | `CopyObject` | `Bucket`, `Key`, `CopySource{Bucket, Key, VersionId}`, `MetadataDirective`, `Metadata{}`, `ContentType`, `TaggingDirective`, `Tagging`, `CopySourceIfMatch`, `CopySourceIfNoneMatch`, `ServerSideEncryption` |
 | `GetObjectAttributes` | `Bucket`, `Key`, `VersionId`, `ObjectAttributes[]` |
 | `ListObjects` | `Bucket`, `Prefix`, `Delimiter`, `Marker`, `MaxKeys`, `EncodingType` |
-| `ListObjectsV2` | `Bucket`, `Prefix`, `Delimiter`, `ContinuationToken`, `StartAfter`, `MaxKeys`, `EncodingType` |
+| `ListObjectsV2` | `Bucket`, `Prefix`, `Delimiter`, `ContinuationToken`, `StartAfter`, `MaxKeys`, `EncodingType`, `FetchOwner`, `ExpectedBucketOwner` |
 | `ListObjectVersions` | `Bucket`, `Prefix`, `Delimiter`, `KeyMarker`, `VersionIdMarker`, `MaxKeys`, `EncodingType` |
 | `GetObjectTagging`, `DeleteObjectTagging` | `Bucket`, `Key`, `VersionId` |
 | `PutObjectTagging` | `Bucket`, `Key`, `VersionId`, `Tagging{TagSet[{Key, Value}]}` |

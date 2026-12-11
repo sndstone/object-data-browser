@@ -136,17 +136,22 @@ class DesktopEngineHost {
       }
       return response;
     }
-    final cancellation = listingCancellation ??
+    final transfer = method == 'startUpload' || method == 'startDownload';
+    final transferCancellation = transfer ? listingCancellation : null;
+    final cancellation = (transfer ? null : listingCancellation) ??
         (isCancellableListingMethod(method) ? ListingCancellation() : null);
+    final admission = transferCancellation ?? cancellation;
     final isListing = isCancellableListingMethod(method);
     if (cancellation != null && isListing) _listings[cancellation] = null;
     var entered = false;
+    var transferDispatched = false;
     _EngineProcess? acquired;
+    void Function()? releaseTransferCancellation;
     try {
-      if (cancellation?.isCancelled ?? false) throw const ListingCancelled();
-      await _enter(key, method, cancellation);
+      if (admission?.isCancelled ?? false) throw const ListingCancelled();
+      await _enter(key, method, admission);
       entered = true;
-      if (cancellation?.isCancelled ?? false) throw const ListingCancelled();
+      if (admission?.isCancelled ?? false) throw const ListingCancelled();
       final process = acquired = await _acquireProcess(
         key: key,
         executablePath: executablePath,
@@ -154,7 +159,33 @@ class DesktopEngineHost {
         workingDirectory: workingDirectory,
       );
       if (cancellation != null && isListing) _listings[cancellation] = process;
-      if (cancellation?.isCancelled ?? false) throw const ListingCancelled();
+      if (admission?.isCancelled ?? false) throw const ListingCancelled();
+      String? cancellableJobId;
+      var sentCancel = false;
+      Future<void> stopTransfer() async {
+        final jobId = cancellableJobId;
+        if (jobId == null || sentCancel) return;
+        sentCancel = true;
+        try {
+          final response = await process.send(
+            request: {
+              'requestId': '${request['requestId']}-cancel',
+              'engineVersion': request['engineVersion'],
+              'method': 'cancelTransfer',
+              'params': {'jobId': jobId},
+            },
+            timeout: const Duration(seconds: 15),
+          );
+          if (response.payload['ok'] == true) process.setPaused(false);
+        } catch (_) {
+          // The original request reports its final outcome. A stop request
+          // can race with completion and must never discard that response.
+        }
+      }
+
+      releaseTransferCancellation = transferCancellation?.onCancel(() {
+        unawaited(stopTransfer());
+      });
       final pending = process.send(
           request: request,
           timeout: timeout ?? requestTimeout,
@@ -169,6 +200,11 @@ class DesktopEngineHost {
             final job = event['job'];
             final id = job is Map ? job['id']?.toString() : null;
             if (id != null) _jobOwners['$key/$id'] = process;
+            if (concurrentControls && id != null && job is Map &&
+                job['canCancel'] == true && transferCancellation != null) {
+              cancellableJobId = id;
+              if (transferCancellation.isCancelled) unawaited(stopTransfer());
+            }
             if (!concurrentControls && job is Map) {
               event = {
                 ...event,
@@ -182,6 +218,7 @@ class DesktopEngineHost {
             }
             onEvent?.call(event);
           });
+      transferDispatched = transfer;
       final response = cancellation == null
           ? await pending
           : await cancellation.wait(pending);
@@ -202,6 +239,11 @@ class DesktopEngineHost {
       }
       return response;
     } catch (_) {
+      if (transferDispatched &&
+          transferCancellation is ActionScope &&
+          transferCancellation.isCancelled) {
+        transferCancellation.outcomeUnknown = true;
+      }
       if (cancellation is ActionScope &&
           cancellation.isCancelled &&
           acquired != null &&
@@ -214,6 +256,7 @@ class DesktopEngineHost {
       if (cancellation?.isCancelled ?? false) throw const ListingCancelled();
       rethrow;
     } finally {
+      releaseTransferCancellation?.call();
       if (cancellation != null) _listings.remove(cancellation);
       if (entered) {
         _active--;

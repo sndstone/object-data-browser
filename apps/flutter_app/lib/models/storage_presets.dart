@@ -22,6 +22,8 @@ class StoragePresets {
     'custom': 'Transition to an endpoint storage class',
     'multipart': 'Remove incomplete uploads after 7 days',
     'history': 'Expire old versions after 90 days; retain 5',
+    'expire': 'Expire current objects after a set age',
+    'deleteMarkers': 'Remove expired delete markers',
   };
 
   static String partition(EndpointProfile profile) {
@@ -174,7 +176,7 @@ class StoragePresets {
       throw const FormatException(
           'Select a storage class supported by this endpoint.');
     }
-    if (preset == 'history' && enabled && !versioned) {
+    if ({'history', 'deleteMarkers'}.contains(preset) && enabled && !versioned) {
       throw const FormatException(
           'This preset requires bucket version history.');
     }
@@ -216,13 +218,15 @@ class StoragePresets {
       throw const FormatException(
           'Invalid age, retained count, transition order or object-size range. Standard-IA needs at least 30 days.');
     }
-    if (preset == 'multipart' &&
+    if ({'multipart', 'deleteMarkers'}.contains(preset) &&
         (tags.isNotEmpty ||
             minimumBytes != null ||
             maximumBytes != null ||
             expirationDays != null)) {
-      throw const FormatException(
-          'Incomplete-upload cleanup supports a prefix filter only.');
+      throw const FormatException('This template supports a prefix filter only.');
+    }
+    if (preset == 'expire' && expirationDays == null) {
+      throw const FormatException('Enter the age at which current objects expire.');
     }
     final lastTransition = switch (preset) {
       'tier' || 'archive' || 'deepArchive' => finalDay,
@@ -309,6 +313,8 @@ class StoragePresets {
           'NoncurrentDays': noncurrentDays ?? 90,
           'NewerNoncurrentVersions': retainVersions ?? 5
         };
+      case 'deleteMarkers':
+        rule['Expiration'] = {'ExpiredObjectDeleteMarker': true};
     }
     if (rules.length >= 1000) {
       throw const FormatException(

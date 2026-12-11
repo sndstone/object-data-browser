@@ -2,6 +2,7 @@ use crate::client::{Client, Payload, Retry};
 use crate::download_destination::DestinationIndex;
 use crate::source_snapshot::SourceSnapshot;
 use crate::transfer_workers::run_bounded;
+use crate::transfer_cancel;
 use crate::{
     encryption_headers, now_iso, required_text, uncertain_mutation, SidecarError, SidecarResult,
 };
@@ -19,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+#[cfg(test)]
 use uuid::Uuid;
 
 const MIB: u64 = 1024 * 1024;
@@ -33,13 +35,12 @@ const MAX_S3_OBJECT_BYTES: u64 = 50_000 * 1024 * 1024 * 1024;
 const MAX_PART_OUTPUT_LINES: u64 = 64;
 const S3_XMLNS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
-/// Interactive transfer controls are unsupported in the sequential Rust engine,
-/// matching the SDK engine contract.
+/// Only cancellation is supported for foreground transfers.
 #[allow(dead_code)]
 pub fn unsupported_transfer_control() -> SidecarError {
     SidecarError::new(
         "unsupported_feature",
-        "Interactive transfer control is unavailable in the sequential Rust engine.",
+        "The raw Rust engine does not support pausing or resuming transfers.",
     )
 }
 
@@ -124,12 +125,16 @@ impl TransferProgress {
     }
 
     fn emit(&self, status: &str, current_item: Option<String>) {
+        self.emit_progress(status, current_item, false);
+    }
+
+    fn emit_progress(&self, status: &str, current_item: Option<String>, force: bool) {
         let (bytes_transferred, parts_completed, items_completed, output_lines, current_item) = {
             let mut state = self.state.lock().unwrap();
             if current_item.is_some() {
                 state.current_item = current_item;
             }
-            if status == "running" && state.last_activity_emit.elapsed() < self.activity_interval {
+            if !force && status == "running" && state.last_activity_emit.elapsed() < self.activity_interval {
                 return;
             }
             state.last_activity_emit = Instant::now();
@@ -200,12 +205,13 @@ fn transfer_job(
         "partsTotal": parts_total,
         "canPause": false,
         "canResume": false,
-        "canCancel": false,
+        "canCancel": matches!(status, "queued" | "running") && transfer_cancel::current().is_some(),
         "outputLines": output_lines,
     }))
 }
 
-fn emit_transfer_event(job: &Value) {
+pub(crate) fn emit_transfer_event(job: &Value) {
+    transfer_cancel::observe(job);
     let payload = json!({
         "event": "transferProgress",
         "job": job,
@@ -233,10 +239,6 @@ fn progress_fraction(bytes_transferred: u64, total_bytes: u64) -> f64 {
     } else {
         (bytes_transferred as f64 / total_bytes as f64).clamp(0.0, 1.0)
     }
-}
-
-fn short_uuid() -> String {
-    Uuid::new_v4().to_string()[..8].to_string()
 }
 
 fn exact_string_array(value: &Value) -> Vec<String> {
@@ -680,7 +682,8 @@ async fn upload_file_multipart(
         |part| parts.push(part),
     )
     .await
-    .and_then(|()| snapshot.check(path));
+    .and_then(|()| snapshot.check(path))
+    .and_then(|()| transfer_cancel::check());
 
     let complete_result = match parts_result {
         Err(error) => Err(error),
@@ -735,7 +738,7 @@ async fn upload_file_multipart(
 
     if complete_result.is_err() {
         // Workers have already drained inside run_bounded before we reach here.
-        let _ = client
+        let cleanup = client
             .send(
                 Method::DELETE,
                 Some(bucket_name),
@@ -746,6 +749,14 @@ async fn upload_file_multipart(
                 Retry::Safe,
             )
             .await;
+        if complete_result.as_ref().is_err_and(|error| error.code == "transfer_cancelled")
+            && !cleanup.is_ok_and(|response| response.status.is_success() || response.status.as_u16() == 404)
+        {
+            return Err(SidecarError::new(
+                "transfer_cleanup_unknown",
+                "Upload stopped, but the provider did not confirm multipart cleanup.",
+            ));
+        }
     }
 
     complete_result
@@ -811,7 +822,7 @@ pub async fn start_upload(params: Value) -> SidecarResult {
 
     let client = Arc::new(Client::new(&params["profile"])?);
     let concurrency = transfer_concurrency(&client);
-    let job_id = format!("upload-{}", short_uuid());
+    let job_id = transfer_cancel::id("upload");
     let label = format!("Upload {} file(s) to {bucket_name}", plan.len());
     let strategy_label = transfer_strategy_label("upload", uses_multipart);
     let part_size_bytes = if parts_total > 0 {
@@ -861,6 +872,7 @@ pub async fn start_upload(params: Value) -> SidecarResult {
     );
 
     for item in &plan {
+        transfer_cancel::check()?;
         item.snapshot.check(&item.path)?;
         {
             let mut state = progress.state.lock().unwrap();
@@ -930,7 +942,7 @@ pub async fn start_upload(params: Value) -> SidecarResult {
                 .output_lines
                 .push(format!("Finished uploading {}.", item.file_name));
         }
-        progress.emit("running", Some(item.file_name.clone()));
+        progress.emit_progress("running", Some(item.file_name.clone()), true);
     }
 
     let (bytes_transferred, items_completed, parts_completed, output_lines) = {
@@ -1426,7 +1438,7 @@ pub async fn start_download(params: Value) -> SidecarResult {
         }
     }
 
-    let job_id = format!("download-{}", short_uuid());
+    let job_id = transfer_cancel::id("download");
     let label = format!("Download {} object(s) from {bucket_name}", keys.len());
     let strategy_label = transfer_strategy_label("download", uses_multipart);
     let part_size_bytes = if parts_total > 0 {
@@ -1475,6 +1487,7 @@ pub async fn start_download(params: Value) -> SidecarResult {
         .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
 
     for (key, meta) in keys.iter().zip(&metas) {
+        transfer_cancel::check()?;
         let staged = destination_index
             .stage()
             .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
@@ -1505,7 +1518,7 @@ pub async fn start_download(params: Value) -> SidecarResult {
             )
             .await?;
         } else {
-            download_object_single(
+            transfer_cancel::interrupt(download_object_single(
                 &client,
                 meta.etag.clone(),
                 meta.version_id.clone(),
@@ -1516,7 +1529,7 @@ pub async fn start_download(params: Value) -> SidecarResult {
                 max_attempts,
                 &progress,
                 &customer_headers,
-            )
+            ))
             .await?;
         }
 
@@ -1538,6 +1551,7 @@ pub async fn start_download(params: Value) -> SidecarResult {
             .await
             .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
 
+        transfer_cancel::check()?;
         let final_path = staged
             .publish_with_index(&mut destination_index, key, conflict_policy)
             .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
@@ -1551,6 +1565,7 @@ pub async fn start_download(params: Value) -> SidecarResult {
                 .output_lines
                 .push(format!("Finished downloading {key}."));
         }
+        progress.emit_progress("running", Some(key.clone()), true);
     }
 
     let (bytes_transferred, items_completed, parts_completed, output_lines) = {

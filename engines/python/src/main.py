@@ -37,7 +37,7 @@ from typing import Any
 from urllib.parse import quote, urlparse, parse_qsl
 
 
-ENGINE_VERSION = "2.4.0"
+ENGINE_VERSION = "2.4.1"
 
 # Serialize every write to stdout so transferProgress events emitted from worker
 # threads never interleave with request/response lines.
@@ -6152,9 +6152,17 @@ _COPY_HEADERS = {'ContentType': 'Content-Type', 'CacheControl': 'Cache-Control',
 
 def _copy_options(head, options):
     result = {'Metadata': dict(options.get('metadata', head.get('Metadata') or {}))}
+    overrides = options.get('headers') or {}
     for aws, http in _COPY_HEADERS.items():
-        value = (options.get('headers') or {}).get(http, (options.get('headers') or {}).get(aws, head.get(aws)))
-        if value is not None: result[aws] = value
+        value = overrides.get(http, overrides.get(aws, head.get(aws)))
+        if value is None or value == '':
+            continue
+        if aws == 'Expires' and isinstance(value, str):
+            try:
+                value = parsedate_to_datetime(value)
+            except ValueError:
+                raise SidecarError('invalid_config', 'Expires must be an HTTP date.') from None
+        result[aws] = value
     if options.get('storageClass') or head.get('StorageClass'):
         result['StorageClass'] = options.get('storageClass') or head['StorageClass']
     encryption = options.get('encryption') or {}
@@ -6656,13 +6664,28 @@ def _azure_storage_action(params):
     if action == 'objectProperties':
         if params.get('encryption'):
             raise SidecarError('unsupported_feature', 'Azure encryption changes are managed by the storage account; this operation does not change encryption.')
-        condition = {'If-Match': params['expectedETag']} if params.get('expectedETag') else {}
+        _, current, _ = client.request('HEAD', path, query=query)
+        etag = current.get('ETag')
+        expected = params.get('expectedETag')
+        if not etag or (expected and str(expected).strip('"') != etag.strip('"')):
+            raise SidecarError('conflict', 'Object properties changed. Refresh before saving.')
+        condition = {'If-Match': etag}
         if 'metadata' in params:
-            client.request('PUT', path, query={**query, 'comp': 'metadata'}, headers={**condition, **{f'x-ms-meta-{k}': v for k, v in params['metadata'].items()}}, body=b'')
-        if params.get('storageClass'):
-            client.request('PUT', path, query={**query, 'comp': 'tier'}, headers={'x-ms-access-tier': params['storageClass']}, body=b'')
+            _, updated, _ = client.request('PUT', path, query={**query, 'comp': 'metadata'}, headers={**condition, **{f'x-ms-meta-{k}': v for k, v in params['metadata'].items()}}, body=b'')
+            condition['If-Match'] = updated.get('ETag', etag)
         if params.get('headers'):
-            client.request('PUT', path, query={**query, 'comp': 'properties'}, headers={**condition, **{'x-ms-blob-' + k.lower(): v for k, v in params['headers'].items()}}, body=b'')
+            names = {'content-type', 'cache-control', 'content-disposition', 'content-encoding',
+                     'content-language', 'content-md5'}
+            changes = {k.lower(): v for k, v in params['headers'].items()}
+            if changes.keys() - names:
+                raise SidecarError('invalid_config', 'An unsupported Azure content property was supplied.')
+            properties = {k.lower(): v for k, v in current.items() if k.lower() in names}
+            properties.update(changes)
+            _, updated, _ = client.request('PUT', path, query={**query, 'comp': 'properties'},
+                                           headers={**condition, **{'x-ms-blob-' + k: v for k, v in properties.items()}}, body=b'')
+            condition['If-Match'] = updated.get('ETag', etag)
+        if params.get('storageClass'):
+            client.request('PUT', path, query={**query, 'comp': 'tier'}, headers={**condition, 'x-ms-access-tier': params['storageClass']}, body=b'')
         return {'applied': True}
     raise SidecarError('unsupported_feature', f'{action} is not available for Azure Blob on this engine.')
 

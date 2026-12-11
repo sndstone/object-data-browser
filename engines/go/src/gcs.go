@@ -579,9 +579,9 @@ func handleGCSRequest(method string, params map[string]interface{}) (result map[
 		}
 		return c.signedURL(bucket, key, asString(params["versionId"]), min(604800, maxInt(asInt(params["expirationSeconds"]), 1, 3600)), time.Now().UTC())
 	case "startUpload":
-		return c.startUpload(ctx, p, bucket, params)
+		return c.startUpload(transferContext(params, ctx), p, bucket, params)
 	case "startDownload":
-		return c.startDownload(ctx, p, bucket, params)
+		return c.startDownload(transferContext(params, ctx), p, bucket, params)
 	}
 	return nil, &sidecarError{Code: "unsupported_feature", Message: "Unsupported Cloud Storage method."}
 }

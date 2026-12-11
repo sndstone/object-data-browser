@@ -688,70 +688,42 @@ class _AppHeader extends StatelessWidget {
           color: theme.colorScheme.outlineVariant,
         ),
       ),
-      child: ResponsiveLayoutTransition(
-        layoutKey: phone
-            ? 'phone'
-            : desktopWide
-                ? 'desktop'
-                : 'tablet',
-        animateSize: true,
-        duration: AppMotion.duration(context,
-            enabled: controller.settings.enableAnimations, milliseconds: 240),
-        child: desktopWide
-            ? Row(
-                children: [
-                  Expanded(
-                    child: _DesktopHeaderMark(controller: controller),
+      child: Row(children: [
+        Expanded(
+          child: phone
+              ? Text(
+                  _phoneTitle(controller),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleMedium
+                      ?.copyWith(fontWeight: FontWeight.w700),
+                )
+              : AnimatedSwitcher(
+                  duration: AppMotion.duration(context,
+                      enabled: controller.settings.enableAnimations),
+                  layoutBuilder: (current, previous) => Stack(
+                    alignment: Alignment.centerLeft,
+                    children: [...previous, if (current != null) current],
                   ),
-                  SizedBox(width: desktopCompact ? 12 : 16),
-                  ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: desktopCompact ? 430 : 500,
-                    ),
-                    child: _HeaderControlStrip(
-                      controller: controller,
-                      embedded: true,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  _HeaderThemeToggle(controller: controller),
-                ],
-              )
-            : phone
-                // One compact bar: where you are, plus a chip that opens the
-                // endpoint and engine switcher.
-                ? Row(children: [
-                    Expanded(
-                      child: Text(
-                        _phoneTitle(controller),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: _HeaderControlStrip(
-                          controller: controller, embedded: true),
-                    ),
-                  ])
-                : Row(children: [
-                    Expanded(
-                      flex: 5,
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: _HeaderControlStrip(
-                          controller: controller,
-                          embedded: true,
-                          outlined: false,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    _HeaderThemeToggle(controller: controller),
-                  ]),
-      ),
+                  child: desktopWide
+                      ? _DesktopHeaderMark(controller: controller)
+                      : const SizedBox.shrink(),
+                ),
+        ),
+        const SizedBox(width: 8),
+        if (phone)
+          Flexible(
+            child: _HeaderControlStrip(controller: controller, embedded: true),
+          )
+        else ...[
+          SizedBox(
+            width: desktopCompact ? 430 : 500,
+            child: _HeaderControlStrip(controller: controller, embedded: true),
+          ),
+          const SizedBox(width: 12),
+          _HeaderThemeToggle(controller: controller),
+        ],
+      ]),
     );
   }
 }
@@ -927,12 +899,10 @@ class _HeaderControlStrip extends StatelessWidget {
   const _HeaderControlStrip({
     required this.controller,
     this.embedded = false,
-    this.outlined = true,
   });
 
   final AppController controller;
   final bool embedded;
-  final bool outlined;
 
   @override
   Widget build(BuildContext context) {
@@ -1025,17 +995,13 @@ class _HeaderControlStrip extends StatelessWidget {
                                       ])))))))
           : Container(
               constraints: const BoxConstraints(maxWidth: 460),
-              padding: outlined
-                  ? const EdgeInsets.symmetric(horizontal: 10, vertical: 6)
-                  : EdgeInsets.zero,
-              decoration: outlined
-                  ? BoxDecoration(
-                      color: Theme.of(context).colorScheme.surfaceContainerLow,
-                      borderRadius: BorderRadius.circular(9),
-                      border: Border.all(
-                          color: Theme.of(context).colorScheme.outlineVariant),
-                    )
-                  : null,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(9),
+                border: Border.all(
+                    color: Theme.of(context).colorScheme.outlineVariant),
+              ),
               child: Row(
                 children: [
                   Expanded(

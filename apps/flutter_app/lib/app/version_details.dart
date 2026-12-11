@@ -1,5 +1,5 @@
-const String kApplicationVersion = '2.4.0';
-const String kApplicationBuild = '2.4.0+5';
+const String kApplicationVersion = '2.4.1';
+const String kApplicationBuild = '2.4.1+6';
 
 const Map<String, String> kFlutterDependencyVersions = <String, String>{
   'flutter': 'sdk',
@@ -13,9 +13,9 @@ const Map<String, String> kFlutterDependencyVersions = <String, String>{
 };
 
 const Map<String, String> kBundledEngineVersions = <String, String>{
-  'Rust AWS SDK Engine': '2.4.0',
-  'Rust Raw HTTP Engine': '2.4.0',
-  'Go engine': '2.4.0',
-  'Python engine': '2.4.0',
-  'Java engine': '2.4.0',
+  'Rust AWS SDK Engine': '2.4.1',
+  'Rust Raw HTTP Engine': '2.4.1',
+  'Go engine': '2.4.1',
+  'Python engine': '2.4.1',
+  'Java engine': '2.4.1',
 };

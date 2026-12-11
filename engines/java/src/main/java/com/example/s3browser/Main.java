@@ -116,7 +116,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 public final class Main {
-    private static final String ENGINE_VERSION = "2.4.0";
+    private static final String ENGINE_VERSION = "2.4.1";
     private static final int REQUEST_POOL_SIZE = 8;
     // The desktop host normally sends one request per process. Allow a burst of 32 queued
     // requests in addition to eight active requests, without retaining an unbounded backlog.

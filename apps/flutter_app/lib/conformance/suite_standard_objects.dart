@@ -168,12 +168,14 @@ extension _StandardObjects on S3ConformanceSuite {
       final head = await c.call('HeadObject', {'Bucket': _stdBucket, 'Key': key});
       c.status(head, 200);
       for (final entry in headers.entries) {
-        c.header(head, entry.key, entry.value);
+        c.effect(head, 'HeadObject ${entry.key}', entry.value,
+            head.header(entry.key), withoutInput: null);
       }
       final get = await c.call('GetObject', {'Bucket': _stdBucket, 'Key': key});
       c.status(get, 200);
       for (final entry in headers.entries) {
-        c.header(get, entry.key, entry.value);
+        c.effect(get, 'GetObject ${entry.key}', entry.value,
+            get.header(entry.key), withoutInput: null);
       }
       c.body(get, payload, field: 'stored gzip bytes');
     });
@@ -191,10 +193,69 @@ extension _StandardObjects on S3ConformanceSuite {
       for (final op in ['HeadObject', 'GetObject']) {
         final o = await c.call(op, {'Bucket': _stdBucket, 'Key': key});
         c.status(o, 200);
-        c.header(o, 'x-amz-meta-color', 'blue');
-        c.header(o, 'x-amz-meta-purpose', 's3 conformance');
+        c.effect(o, '$op x-amz-meta-color', 'blue',
+            o.header('x-amz-meta-color'), withoutInput: null);
+        c.effect(o, '$op x-amz-meta-purpose', 's3 conformance',
+            o.header('x-amz-meta-purpose'), withoutInput: null);
       }
     });
+    await _responseOverrideChecks();
+    await _expectedBucketOwnerChecks();
+  }
+
+  Future<void> _responseOverrideChecks() async {
+    const key = 'p1/object/basic.bin';
+    const overrides = [
+      ('ResponseContentType', 'content-type', 'text/x-s3-override', 'text/x-s3-override', 'application/octet-stream'),
+      ('ResponseCacheControl', 'cache-control', 'max-age=123', 'max-age=123', null),
+      ('ResponseContentDisposition', 'content-disposition', 'attachment; filename="override.bin"', 'attachment; filename="override.bin"', null),
+      ('ResponseContentLanguage', 'content-language', 'fr-CA', 'fr-CA', null),
+      ('ResponseContentEncoding', 'content-encoding', 'identity', 'identity', null),
+      ('ResponseExpires', 'expires', '2037-01-01T00:00:00Z', 'Thu, 01 Jan 2037 00:00:00 GMT', null),
+    ];
+    for (final (option, header, input, expected, original) in overrides) {
+      await _check('headers.override.$header',
+          category: 'Metadata and headers',
+          title: 'GetObject $option overrides $header for this response',
+          spec: 'An authenticated response override changes this response header only. Object data and stored metadata are unchanged.',
+          body: (c) async {
+        c.requirePassed('object.put');
+        final target = {'Bucket': _stdBucket, 'Key': key};
+        final control = await c.call('GetObject', target);
+        if (!c.status(control, 200)) return;
+        final changed = await c.call('GetObject', {...target, option: input});
+        if (!c.status(changed, 200)) return;
+        c.effect(changed, 'GetObject $header', expected, changed.header(header),
+            withoutInput: control.header(header));
+        c.body(changed, ConformanceBytes.generate(1024, 1));
+        final persisted = await c.call('HeadObject', target);
+        c.status(persisted, 200);
+        c.header(persisted, header, control.header(header) ?? original,
+            explanation: 'A response override must leave stored metadata unchanged.');
+      });
+    }
+  }
+
+  Future<void> _expectedBucketOwnerChecks() async {
+    for (final op in ['ListObjectsV2', 'GetObject', 'HeadObject']) {
+      await _check('headers.expected-owner.${op.toLowerCase()}',
+          category: 'Request headers',
+          title: '$op enforces x-amz-expected-bucket-owner',
+          spec: 'ExpectedBucketOwner with a different AWS account ID returns 403 Forbidden.',
+          body: (c) async {
+        c.requirePassed('object.put');
+        final input = {
+          'Bucket': _stdBucket,
+          if (op != 'ListObjectsV2') 'Key': 'p1/object/basic.bin',
+          if (op == 'ListObjectsV2') 'Prefix': 'p1/object/basic.bin',
+        };
+        if (!c.status(await c.call(op, input), 200)) return;
+        final denied = await c.call(op, {...input, 'ExpectedBucketOwner': '000000000000'});
+        c.effect(denied, 'ExpectedBucketOwner status', 403, denied.httpStatus,
+            withoutInput: 200);
+        c.status(denied, 403, code: 'AccessDenied');
+      });
+    }
   }
 
   Future<void> _checksumChecks() async {
@@ -214,11 +275,13 @@ extension _StandardObjects on S3ConformanceSuite {
         c.header(put, 'x-amz-checksum-$lower', expected);
         final head = await c.call('HeadObject', {'Bucket': _stdBucket, 'Key': key, 'ChecksumMode': 'ENABLED'});
         c.status(head, 200);
-        c.header(head, 'x-amz-checksum-$lower', expected);
+        c.effect(head, 'HeadObject x-amz-checksum-$lower', expected,
+            head.header('x-amz-checksum-$lower'), withoutInput: null);
         c.header(head, 'x-amz-checksum-type', 'FULL_OBJECT', informational: true);
         final get = await c.call('GetObject', {'Bucket': _stdBucket, 'Key': key, 'ChecksumMode': 'ENABLED'});
         c.status(get, 200);
-        c.header(get, 'x-amz-checksum-$lower', expected);
+        c.effect(get, 'GetObject x-amz-checksum-$lower', expected,
+            get.header('x-amz-checksum-$lower'), withoutInput: null);
         c.body(get, data);
       });
       await _check('checksum.$lower.mismatch',
@@ -233,7 +296,9 @@ extension _StandardObjects on S3ConformanceSuite {
           'Key': key,
           'Checksum$algorithm': wrong,
         }, body: S3OpBody.generate(4096, 40 + index));
-        c.status(put, 400, code: 'BadDigest', alternativeCodes: const ['InvalidDigest', 'XAmzContentChecksumMismatch'], informationalCode: true);
+        c.effect(put, 'Wrong checksum rejects upload', false, put.isSuccess,
+            withoutInput: true);
+        c.status(put, 400, code: 'BadDigest', alternativeCodes: const ['InvalidDigest', 'XAmzContentChecksumMismatch']);
         final head = await c.call('HeadObject', {'Bucket': _stdBucket, 'Key': key});
         c.status(head, 404, explanation: 'A rejected upload must not create the object.');
       });
@@ -263,6 +328,8 @@ extension _StandardObjects on S3ConformanceSuite {
         'Key': 'p1/checksum/md5-bad.bin',
         'ContentMD5': ConformanceBytes.md5Base64(utf8.encode('other')),
       }, body: S3OpBody.generate(2048, 48));
+      c.effect(put, 'Wrong Content-MD5 rejects upload', false, put.isSuccess,
+          withoutInput: true);
       c.status(put, 400, code: 'BadDigest');
       c.status(await c.call('HeadObject', {'Bucket': _stdBucket, 'Key': 'p1/checksum/md5-bad.bin'}), 404,
           explanation: 'A rejected upload must not create the object.');
@@ -314,6 +381,9 @@ extension _StandardObjects on S3ConformanceSuite {
           spec: '$op: $expected${code == null ? '' : ' $code'} (RFC 7232 as documented for $op).',
           body: (c) async {
         final o = await c.call(op, {'Bucket': _stdBucket, 'Key': key, ...conditions});
+        if (expected != 200) {
+          c.effect(o, 'Conditional status', expected, o.httpStatus, withoutInput: 200);
+        }
         c.status(o, expected, code: code);
         if (expected == 304) {
           c.header(o, 'etag', etag, informational: true);
@@ -327,8 +397,9 @@ extension _StandardObjects on S3ConformanceSuite {
         body: (c) async {
       const putKey = 'p1/conditional/create-only.txt';
       c.status(await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey, 'IfNoneMatch': '*'}, body: S3OpBody.text('first')), 200);
-      c.status(await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey, 'IfNoneMatch': '*'}, body: S3OpBody.text('second')), 412,
-          code: 'PreconditionFailed');
+      final second = await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey, 'IfNoneMatch': '*'}, body: S3OpBody.text('second'));
+      c.effect(second, 'If-None-Match: * status', 412, second.httpStatus, withoutInput: 200);
+      c.status(second, 412, code: 'PreconditionFailed');
       final get = await c.call('GetObject', {'Bucket': _stdBucket, 'Key': putKey});
       c.body(get, utf8.encode('first'));
     });
@@ -340,16 +411,20 @@ extension _StandardObjects on S3ConformanceSuite {
       const putKey = 'p1/conditional/compare-and-swap.txt';
       final first = await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey}, body: S3OpBody.text('v1'));
       c.fixture(first);
-      c.status(await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey, 'IfMatch': '"00000000000000000000000000000000"'},
-          body: S3OpBody.text('stale')), 412, code: 'PreconditionFailed');
+      final stale = await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey, 'IfMatch': '"00000000000000000000000000000000"'},
+          body: S3OpBody.text('stale'));
+      c.effect(stale, 'Stale If-Match status', 412, stale.httpStatus, withoutInput: 200);
+      c.status(stale, 412, code: 'PreconditionFailed');
       final unchanged = await c.call('GetObject', {'Bucket': _stdBucket, 'Key': putKey});
       c.status(unchanged, 200);
       c.body(unchanged, utf8.encode('v1'), field: 'after the rejected write');
       c.status(await c.call('PutObject', {'Bucket': _stdBucket, 'Key': putKey, 'IfMatch': first.header('etag')},
           body: S3OpBody.text('v2')), 200);
       c.body(await c.call('GetObject', {'Bucket': _stdBucket, 'Key': putKey}), utf8.encode('v2'));
-      c.status(await c.call('PutObject', {'Bucket': _stdBucket, 'Key': 'p1/conditional/absent.txt', 'IfMatch': first.header('etag')},
-          body: S3OpBody.text('x')), 404, code: 'NoSuchKey', informational: true);
+      final absent = await c.call('PutObject', {'Bucket': _stdBucket, 'Key': 'p1/conditional/absent.txt', 'IfMatch': first.header('etag')},
+          body: S3OpBody.text('x'));
+      c.effect(absent, 'If-Match on an absent key', 404, absent.httpStatus, withoutInput: 200);
+      c.status(absent, 404, code: 'NoSuchKey');
     });
   }
 
@@ -377,6 +452,7 @@ extension _StandardObjects on S3ConformanceSuite {
           spec: 'GetObject Range: 206 Partial Content, Content-Range bytes $start-$end/1024, exact slice.',
           body: (c) async {
         final o = await c.call('GetObject', {'Bucket': _stdBucket, 'Key': key, 'Range': range});
+        c.effect(o, 'Range status', 206, o.httpStatus, withoutInput: 200);
         c.status(o, 206);
         c.header(o, 'content-range', 'bytes $start-$end/1024');
         c.header(o, 'content-length', '${end - start + 1}');
@@ -388,7 +464,9 @@ extension _StandardObjects on S3ConformanceSuite {
         title: 'Range starting at the object size',
         spec: 'GetObject Range bytes=1024-: 416 InvalidRange.',
         body: (c) async {
-      c.status(await c.call('GetObject', {'Bucket': _stdBucket, 'Key': key, 'Range': 'bytes=1024-'}), 416, code: 'InvalidRange');
+      final o = await c.call('GetObject', {'Bucket': _stdBucket, 'Key': key, 'Range': 'bytes=1024-'});
+      c.effect(o, 'Range status', 416, o.httpStatus, withoutInput: 200);
+      c.status(o, 416, code: 'InvalidRange');
     });
     await _check('range.multiple',
         category: 'Range requests',
@@ -707,7 +785,7 @@ extension _StandardObjects on S3ConformanceSuite {
         'Key': key,
         'Tagging': {'TagSet': [for (var i = 0; i < 11; i++) {'Key': 'k$i', 'Value': 'v'}]},
       });
-      c.status(o, 400, code: 'BadRequest', alternativeCodes: const ['InvalidTag'], informationalCode: true);
+      c.status(o, 400, code: 'BadRequest', alternativeCodes: const ['InvalidTag']);
     });
   }
 
@@ -918,7 +996,7 @@ extension _StandardObjects on S3ConformanceSuite {
       c.header(head, 'x-amz-server-side-encryption-customer-algorithm', 'AES256');
       c.body(await c.call('GetObject', {'Bucket': _stdBucket, 'Key': objectKey}, customerKey: key), data);
       c.status(await c.call('GetObject', {'Bucket': _stdBucket, 'Key': objectKey}, customerKey: other), 403,
-          code: 'AccessDenied', informationalCode: true);
+          code: 'AccessDenied');
       _state['sse.c.keys'] = (key, other);
     });
     await _check('sse.c.copy',
@@ -936,11 +1014,11 @@ extension _StandardObjects on S3ConformanceSuite {
         'CopySource': {'Bucket': _stdBucket, 'Key': 'p1/sse/c.bin'},
       }, customerKey: other, sourceCustomerKey: key);
       c.status(copy, 200);
-      c.header(copy, 'x-amz-server-side-encryption-customer-algorithm', 'AES256', informational: true);
+      c.header(copy, 'x-amz-server-side-encryption-customer-algorithm', 'AES256');
       c.body(await c.call('GetObject', {'Bucket': _stdBucket, 'Key': 'p1/sse/c-copy.bin'}, customerKey: other),
           ConformanceBytes.generate(2048, 52));
       c.status(await c.call('HeadObject', {'Bucket': _stdBucket, 'Key': 'p1/sse/c-copy.bin'}, customerKey: key), 403,
-          explanation: 'The copy is encrypted with the new key only.', informational: true);
+          explanation: 'The copy is encrypted with the new key only.');
     });
     _state.remove('sse.c.keys');
   }

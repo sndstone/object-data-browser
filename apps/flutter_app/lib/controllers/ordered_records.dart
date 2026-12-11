@@ -8,6 +8,9 @@ class OrderedRecords<T> {
   final LinkedHashMap<String, T> _records = LinkedHashMap();
   List<T>? _snapshot;
   T? byId(String id) => _records[id];
+  void remove(String id) {
+    if (_records.remove(id) != null) _snapshot = null;
+  }
   List<T> get snapshot =>
       _snapshot ??= List<T>.unmodifiable(_records.values.toList().reversed);
   void upsert(T record) {

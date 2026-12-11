@@ -393,6 +393,7 @@ class AppController extends ChangeNotifier {
   final Map<String, EndpointProfile> _persistedProfiles = {};
   final Map<String, ActionScope> _actionScopes = {};
   final Map<String, String> _jobEngineOwners = {};
+  final Map<String, String> _foregroundTransferIds = {};
   String profilePersistenceStatusFor(String id) =>
       _credentialStoreError != null ||
               persistenceState.profileSaved(id) == false
@@ -1891,7 +1892,7 @@ class AppController extends ChangeNotifier {
           source: 'task-tray',
         );
       });
-    }, trackTask: AppPlatform.isMobile);
+    }, engineId: requestEngine);
   }
 
   void _registerUploadRetry(
@@ -1993,7 +1994,10 @@ class AppController extends ChangeNotifier {
               });
           notifyListeners();
         });
+    final scope = ActionScope.current;
     await batch.prepare();
+    scope?.check();
+    final release = scope?.onCancel(batch.stopQueuedFiles);
     _uploadBatch = batch;
     _pendingUploadRelists[id] = _PendingObjectRelist(
       profileId: profile.id,
@@ -2026,6 +2030,7 @@ class AppController extends ChangeNotifier {
           responseStatus: job.status);
       _maybeRelistAfterUpload(job);
     } finally {
+      release?.call();
       _uploadBatch = null;
       notifyListeners();
     }
@@ -2093,6 +2098,7 @@ class AppController extends ChangeNotifier {
           plainKeys,
         );
         for (final group in groups) {
+          ActionScope.current?.check();
           final retryKeys = List<String>.of(group.keys);
           final downloadEncryption = group.encryption;
           final job = await _engineService.startDownload(
@@ -2115,7 +2121,8 @@ class AppController extends ChangeNotifier {
                   severity: BannerSeverity.warning);
               return;
             }
-            await _guard('Transfers', () async {
+            await _runPreparingTransfer(TransferStatusDirection.download,
+                retryKeys.length, () => _guard('Transfers', () async {
               final next = await _engineService.startDownload(
                   encryption: await _downloadEncryption(
                     selectedProfile!,
@@ -2134,7 +2141,7 @@ class AppController extends ChangeNotifier {
               transferJobs = [next, ...transferJobs];
               bannerTaskId = next.id;
               _trackTransferJob(next);
-            });
+            }), engineId: retryEngine);
           }
 
           _retryTransfers[job.id] = replay;
@@ -2158,9 +2165,10 @@ class AppController extends ChangeNotifier {
             objectKey: object?.key,
             source: 'task-tray',
           );
+          if (ActionScope.current?.isCancelled ?? false) break;
         }
       });
-    }, trackTask: AppPlatform.isMobile);
+    });
   }
 
   Future<void> pauseTransfer(String jobId) async {
@@ -2212,24 +2220,16 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> cancelTransfer(String jobId) async {
-    if (jobId.startsWith('mobile-') ||
-        _uploadBatch?.id == jobId ||
-        _downloadBatch?.id == jobId) {
-      final job = transferJobs.where((job) => job.id == jobId).firstOrNull;
-      final direction = job?.direction ?? 'upload';
-      _actionScopes[_busyTaskIds[direction]]?.cancel();
-      if (_uploadBatch?.id == jobId) await _uploadBatch!.control('cancel');
-      if (_downloadBatch?.id == jobId) await _downloadBatch!.cancel();
+    final job = _transfers.byId(jobId);
+    if (job != null && _foregroundTransferIds[job.direction] == jobId &&
+        _actionScopes.containsKey(_busyTaskIds[job.direction])) {
+      cancelForegroundTransfer(job.direction);
       return;
     }
     await _runTransferControl(
         jobId,
         'cancel',
         () => _guard('Transfers', () async {
-              if (_uploadBatch?.id == jobId) {
-                await _uploadBatch!.control('cancel');
-                return;
-              }
               final response = await _engineService.cancelTransfer(
                 engineId: _jobEngineOwners[jobId] ?? activeEngineId,
                 jobId: jobId,
@@ -2247,6 +2247,37 @@ class AppController extends ChangeNotifier {
               _trackTransferJob(job);
               notifyListeners();
             }));
+  }
+
+  bool canCancelForegroundTransfer(String direction) {
+    final scope = _actionScopes[_busyTaskIds[direction]];
+    return scope != null && !scope.isCancelled;
+  }
+
+  void cancelForegroundTransfer(String direction) {
+    final id = _busyTaskIds[direction];
+    final scope = _actionScopes[id];
+    if (scope == null || scope.isCancelled) return;
+    final jobId = _foregroundTransferIds[direction];
+    final current = jobId == null ? null : _transfers.byId(jobId);
+    if (current != null) {
+      final stopping = current.copyWith(
+        status: 'cancelling',
+        canCancel: false,
+        canPause: false,
+        canResume: false,
+      );
+      _replaceTransfer(stopping);
+      _trackTransferJob(stopping);
+    } else {
+      final preparing = id == null ? null : _taskById(id);
+      if (preparing != null) {
+        _upsertTask(preparing.copyWith(status: 'cancelling', canCancel: false));
+      }
+      if (bannerTaskId == id) bannerMessage = 'Stopping $direction…';
+    }
+    scope.cancel();
+    notifyListeners();
   }
 
   /// Pause/resume/cancel. When the banner shows this transfer it stays
@@ -2339,8 +2370,6 @@ class AppController extends ChangeNotifier {
         stopped = true;
       }
     }
-    if (_uploadBatch != null) unawaited(_uploadBatch!.control('cancel'));
-    if (_downloadBatch != null) unawaited(_downloadBatch!.cancel());
     if (stopped) {
       bannerMessage =
           'Transfer stopped when the app entered the background. Check Jobs before retrying.';
@@ -2355,6 +2384,11 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> cancelTask(BrowserTaskRecord task) async {
+    if (const {'upload', 'download'}.contains(task.actionKey) &&
+        _busyTaskIds[task.actionKey] == task.id) {
+      cancelForegroundTransfer(task.actionKey!);
+      return;
+    }
     if (task.kind == BrowserTaskKind.transfer) {
       await cancelTransfer(task.id);
       return;
@@ -4162,7 +4196,7 @@ class AppController extends ChangeNotifier {
   /// preparing indicator while local files are sized and the engine starts.
   Future<void> _runPreparingTransfer(TransferStatusDirection direction,
       int itemCount, Future<void> Function() operation,
-      {bool trackTask = true}) async {
+      {String? engineId}) async {
     final actionKey = direction.name;
     if (_busyActions.contains(actionKey)) return;
     final upload = direction == TransferStatusDirection.upload;
@@ -4175,9 +4209,29 @@ class AppController extends ChangeNotifier {
       message: message,
     );
     _preparingTransfer = preparing;
+    final before = _guardErrorSequence;
+    ActionScope? scope;
     try {
-      await _runBusy(actionKey, message, operation, trackTask: trackTask);
+      await _runBusy(actionKey, message, () async {
+        scope = ActionScope.current;
+        await operation();
+      }, engineId: engineId);
     } finally {
+      final id = _foregroundTransferIds.remove(actionKey);
+      final job = id == null ? null : _transfers.byId(id);
+      if (job != null && (scope?.isCancelled == true || before != _guardErrorSequence)) {
+        final status = scope?.outcomeUnknown == true
+            ? 'unknown'
+            : job.status == 'cancelling' && scope?.isCancelled == true
+                ? 'cancelled'
+                : 'failed';
+        final finished = job.copyWith(
+          status: status, canCancel: false, canPause: false, canResume: false,
+        );
+        _replaceTransfer(finished);
+        _trackTransferJob(finished);
+        _maybeRelistAfterUpload(finished);
+      }
       if (identical(_preparingTransfer, preparing)) _preparingTransfer = null;
     }
   }
@@ -4649,13 +4703,16 @@ class AppController extends ChangeNotifier {
       _guardErrorSequence += 1;
       if (ActionScope.current != null) {
         ActionScope.current!.cancel();
-        bannerMessage = _isListingActionKey(_busyTaskIds.entries
-                    .where((e) => _actionScopes[e.value] == ActionScope.current)
-                    .firstOrNull
-                    ?.key ??
-                '')
-            ? 'Listing cancelled. Keeping the results already loaded.'
-            : 'Action stopped. Completed work is retained.';
+        final action = _busyTaskIds.entries
+            .where((entry) => _actionScopes[entry.value] == ActionScope.current)
+            .firstOrNull?.key;
+        bannerMessage = switch (action) {
+          'upload' => 'Upload cancelled.',
+          'download' => 'Download cancelled.',
+          final key? when _isListingActionKey(key) =>
+              'Listing cancelled. Keeping the results already loaded.',
+          _ => 'Action stopped. Completed work is retained.',
+        };
       } else {
         _listingCancelled = true;
         _showListingCancelled();
@@ -4698,6 +4755,7 @@ class AppController extends ChangeNotifier {
   Future<void> _runBusy(
       String actionKey, String busyMessage, Future<void> Function() operation,
       {bool trackTask = true,
+      String? engineId,
       String? doneMessage,
       String? keepBannerTaskId,
       int? itemCount}) async {
@@ -4718,7 +4776,7 @@ class AppController extends ChangeNotifier {
     }
     final taskId = _nextTaskId(actionKey);
     final parentScope = ActionScope.current;
-    final scope = ActionScope(engineId: activeEngineId);
+    final scope = ActionScope(engineId: engineId ?? activeEngineId);
     _actionScopes[taskId] = scope;
     final startedAt = DateTime.now();
     final guardMarker = _guardErrorSequence;
@@ -5273,6 +5331,16 @@ class AppController extends ChangeNotifier {
       ),
     );
   }
+
+  Future<void> deleteBucketCors() => _mutateBucketAdmin(
+        actionKey: 'bucket-cors',
+        busyMessage: 'Removing CORS configuration...',
+        operation: (profile, bucket) => _engineService.deleteBucketCors(
+          engineId: activeEngineId,
+          profile: profile,
+          bucketName: bucket.name,
+        ),
+      );
 
   Future<void> saveBucketEncryption(String encryptionJson) async {
     await _mutateBucketAdmin(
@@ -5969,6 +6037,16 @@ class AppController extends ChangeNotifier {
     _jobEngineOwners.putIfAbsent(
         job.id, () => ActionScope.current?.engineId ?? activeEngineId);
     final currentTask = _taskById(job.id);
+    final prep = _busyTaskIds[job.direction];
+    if (prep != null && const {'upload', 'download'}.contains(job.direction)) {
+      _tasks.remove(prep);
+      if (selectedTaskId == prep) selectedTaskId = job.id;
+      if (const {'queued', 'running', 'paused', 'cancelling'}.contains(job.status)) {
+        _foregroundTransferIds[job.direction] = job.id;
+      } else if (_foregroundTransferIds[job.direction] == job.id) {
+        _foregroundTransferIds.remove(job.direction);
+      }
+    }
     final now = DateTime.now();
     var rate = currentTask?.bytesPerSecond ?? 0.0;
     final previousTime = currentTask?.sampledAt;
@@ -6045,6 +6123,11 @@ class AppController extends ChangeNotifier {
     if (_downloadBatch?.consume(job) ?? false) return;
     if (_busyActions.contains(job.direction)) {
       bannerTaskId = job.id;
+      if (const {'running', 'queued', 'paused'}.contains(job.status) &&
+          _actionScopes[_busyTaskIds[job.direction]]?.isCancelled == true) {
+        job = job.copyWith(
+            status: 'cancelling', canCancel: false, canPause: false, canResume: false);
+      }
     }
     _replaceTransfer(job);
     _trackTransferJob(job);
@@ -6056,14 +6139,16 @@ class AppController extends ChangeNotifier {
       return;
     }
     final status = job.status.toLowerCase();
-    if (status == 'failed' ||
+    final partial = (status == 'cancelled' || status == 'canceled') &&
+        (job.itemsCompleted ?? 0) > 0;
+    if (!partial && (status == 'failed' ||
         status == 'error' ||
         status == 'cancelled' ||
-        status == 'canceled') {
+        status == 'canceled' || status == 'unknown')) {
       _pendingUploadRelists.remove(job.id);
       return;
     }
-    if (status != 'completed') {
+    if (status != 'completed' && !partial) {
       return;
     }
     final pending = _pendingUploadRelists.remove(job.id);

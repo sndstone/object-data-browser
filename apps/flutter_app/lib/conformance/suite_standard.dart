@@ -182,6 +182,30 @@ extension _SetupAndStandard on S3ConformanceSuite {
           explanation: 'KeyCount includes rolled-up common prefixes.');
       c.equals('Delimiter', '/', o.field('Delimiter'), informational: true);
     });
+    await _listingLimitChecks(prefix, sorted);
+    await _check('list.v2.fetch-owner',
+        category: 'Listing',
+        title: 'FetchOwner controls whether each listed object includes its owner',
+        spec: 'ListObjectsV2 omits Owner by default and with FetchOwner=false; FetchOwner=true includes the owner ID.',
+        body: (c) async {
+      final request = {'Bucket': _stdBucket, 'Prefix': prefix, 'MaxKeys': 2};
+      for (final fetch in <bool?>[null, false, true]) {
+        final o = await c.call('ListObjectsV2', {
+          ...request,
+          if (fetch != null) 'FetchOwner': fetch,
+        });
+        if (!c.status(o, 200)) continue;
+        final items = o.list('Contents');
+        c.isTrue('Contents (FetchOwner=$fetch)', items.isNotEmpty,
+            expected: 'at least one object', actual: items.length);
+        for (final item in items) {
+          final owner = item['Owner'];
+          final hasId = owner is Map && '${owner['ID'] ?? ''}'.isNotEmpty;
+          c.effect(o, 'Owner (FetchOwner=$fetch)', fetch == true,
+              fetch == true ? hasId : owner != null, withoutInput: false);
+        }
+      }
+    });
     await _check('list.v2.pagination',
         category: 'Listing',
         title: 'ListObjectsV2 pages with MaxKeys and ContinuationToken',
@@ -204,7 +228,12 @@ extension _SetupAndStandard on S3ConformanceSuite {
           return;
         }
         final page = [for (final item in o.list('Contents')) '${item['Key']}'];
-        c.isTrue('page $pages size', page.length <= 2, expected: 'at most MaxKeys (2)', actual: page.length);
+        c.effect(o, 'page $pages respects MaxKeys=2', true, page.length <= 2,
+            withoutInput: false);
+        c.equals('page $pages KeyCount', page.length, o.field('KeyCount'));
+        if (token != null) {
+          c.equals('ContinuationToken', token, o.field('ContinuationToken'));
+        }
         seen.addAll(page);
         final truncated = o.field('IsTruncated') == true;
         if (!truncated) break;
@@ -226,8 +255,8 @@ extension _SetupAndStandard on S3ConformanceSuite {
       final o = await c.call('ListObjectsV2',
           {'Bucket': _stdBucket, 'Prefix': prefix, 'StartAfter': 'p1/list/b.txt'});
       c.status(o, 200);
-      c.equals('Contents[].Key', sorted.where((k) => _bytewiseAfter(k, 'p1/list/b.txt')).toList(),
-          [for (final item in o.list('Contents')) item['Key']]);
+      c.effect(o, 'Contents[].Key', sorted.where((k) => _bytewiseAfter(k, 'p1/list/b.txt')).toList(),
+          [for (final item in o.list('Contents')) item['Key']], withoutInput: sorted);
       c.equals('StartAfter', 'p1/list/b.txt', o.field('StartAfter'), informational: true);
     });
     await _check('list.v2.encoding-url',
@@ -355,6 +384,79 @@ extension _SetupAndStandard on S3ConformanceSuite {
       final raw = [for (final item in o.list('Contents')) '${item['Key']}'];
       final decode = _sdkDecodes(c) ? (String v) => v : _formDecode;
       c.equals('decoded Contents[].Key', sorted, [for (final key in raw) decode(key)]);
+    });
+  }
+
+  Future<void> _listingLimitChecks(String prefix, List<String> sorted) async {
+    final limits = {
+      0, 1, sorted.length - 1, sorted.length, sorted.length + 1,
+      ...config.additionalListLimits.where((value) => value >= 0 && value <= 1000).take(5),
+    };
+    for (final limit in limits) {
+      await _check('list.v2.max-keys.$limit',
+          category: 'Listing',
+          title: 'ListObjectsV2 with MaxKeys=$limit (${sorted.length} keys under the prefix)',
+          spec: 'MaxKeys limits the number of entries per page. KeyCount matches the page. Continuation covers remaining keys in order.',
+          body: (c) async {
+        final seen = <String>[];
+        final tokens = <String>{};
+        String? token;
+        for (var pageIndex = 0; pageIndex <= sorted.length; pageIndex++) {
+          final o = await c.call('ListObjectsV2', {
+            'Bucket': _stdBucket,
+            'Prefix': prefix,
+            'MaxKeys': limit,
+            if (token != null) 'ContinuationToken': token,
+          });
+          if (!c.status(o, 200)) return;
+          final page = [for (final item in o.list('Contents')) '${item['Key']}'];
+          c.effect(o, 'Page stays within MaxKeys=$limit', true,
+              page.length <= limit, withoutInput: false);
+          c.effect(o, 'MaxKeys', limit, o.field('MaxKeys'), withoutInput: 1000);
+          c.equals('KeyCount', page.length, o.field('KeyCount'));
+          if (page.length > limit || limit == 0) return;
+          seen.addAll(page);
+          final next = o.field('NextContinuationToken') as String?;
+          if (o.field('IsTruncated') != true) {
+            c.equals('NextContinuationToken after last page', null, next);
+            break;
+          }
+          if (!c.isTrue('Continuation token',
+              next != null && next.isNotEmpty && tokens.add(next),
+              expected: 'a new token on a truncated page', actual: next)) {
+            break;
+          }
+          token = next;
+        }
+        c.equals('Keys across pages', sorted, seen);
+      });
+    }
+
+    await _check('list.v2.delimiter-limit',
+        category: 'Listing',
+        title: 'Common prefixes consume a slot under MaxKeys',
+        spec: 'MaxKeys=1 counts a rolled-up CommonPrefix as one entry and paginates it exactly once.',
+        body: (c) async {
+      final o = await c.call('ListObjectsV2', {
+        'Bucket': _stdBucket,
+        'Prefix': prefix,
+        'StartAfter': '${prefix}b.txt',
+        'Delimiter': '/',
+        'MaxKeys': 1,
+      });
+      if (!c.status(o, 200)) return;
+      final keys = o.list('Contents');
+      final prefixes = o.list('CommonPrefixes');
+      c.effect(o, 'Contents + CommonPrefixes respect MaxKeys=1',
+          true, keys.length + prefixes.length <= 1, withoutInput: false);
+      c.equals('KeyCount', keys.length + prefixes.length, o.field('KeyCount'));
+      c.equals('CommonPrefixes', ['${prefix}c/'],
+          [for (final item in prefixes) item['Prefix']]);
+      c.equals('Contents', 0, keys.length);
+      c.equals('IsTruncated', true, o.field('IsTruncated'));
+      c.isTrue('NextContinuationToken',
+          '${o.field('NextContinuationToken') ?? ''}'.isNotEmpty,
+          expected: 'present', actual: o.field('NextContinuationToken'));
     });
   }
 

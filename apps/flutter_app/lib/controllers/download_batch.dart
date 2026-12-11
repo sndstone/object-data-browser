@@ -1,5 +1,4 @@
 import '../models/domain_models.dart';
-import '../services/engine_service.dart';
 import '../services/listing_cancellation.dart';
 
 /// Groups mixed plaintext/encrypted downloads without retaining decrypt keys.
@@ -8,13 +7,10 @@ class DownloadBatch {
   DownloadBatch(
       {required this.id,
       required this.keys,
-      required this.engine,
-      required this.engineId,
       required this.dispatch,
       required this.onUpdate});
-  final String id, engineId;
+  final String id;
   final List<String> keys;
-  final EngineService engine;
   final Future<TransferJob> Function(String key) dispatch;
   final void Function(TransferJob) onUpdate;
   final Set<String> _children = {};
@@ -91,12 +87,9 @@ class DownloadBatch {
     return _snapshot(status);
   }
 
-  Future<void> cancel() async {
+  void stopQueuedFiles() {
+    if (_done || _cancelled) return;
     _cancelled = true;
-    final child = _child;
-    if (!_done) onUpdate(_snapshot('cancelling'));
-    if (_dispatching && child != null && child.canCancel) {
-      consume(await engine.cancelTransfer(engineId: engineId, jobId: child.id));
-    }
+    onUpdate(_snapshot('cancelling'));
   }
 }

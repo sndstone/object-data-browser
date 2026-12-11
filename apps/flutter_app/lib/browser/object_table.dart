@@ -23,6 +23,8 @@ class ObjectTable extends StatelessWidget {
       required this.descending,
       required this.onSort,
       required this.onToggle,
+      this.onSelectAll,
+      this.onClearSelection,
       required this.contentTypeFor,
       required this.onSelect,
       required this.onShowContextMenu});
@@ -36,6 +38,7 @@ class ObjectTable extends StatelessWidget {
   final bool descending;
   final ValueChanged<BrowserObjectSortField> onSort;
   final void Function(ObjectEntry object, bool range) onToggle;
+  final VoidCallback? onSelectAll, onClearSelection;
   final String Function(ObjectEntry) contentTypeFor;
   final ValueChanged<ObjectEntry> onSelect;
 
@@ -56,12 +59,27 @@ class ObjectTable extends StatelessWidget {
                     ? 32.0
                     : 36.0,
             MediaQuery.textScalerOf(context).scale(14) + 18);
+        final name = Row(mainAxisSize: MainAxisSize.min, children: [
+          _sortHeader('Name', BrowserObjectSortField.name),
+          IconButton(
+            tooltip: 'Select all matching loaded objects',
+            visualDensity: VisualDensity.compact,
+            onPressed: onSelectAll,
+            icon: const Icon(Icons.select_all, size: 18),
+          ),
+          IconButton(
+            tooltip: 'Clear checked objects',
+            visualDensity: VisualDensity.compact,
+            onPressed: selectedKeys.isEmpty ? null : onClearSelection,
+            icon: const Icon(Icons.deselect, size: 18),
+          ),
+        ]);
         return Column(children: [
           Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               child: narrow
                   ? Wrap(spacing: 4, children: [
-                      _sortHeader('Name', BrowserObjectSortField.name),
+                      name,
                       _sortHeader(
                           'Modified', BrowserObjectSortField.lastModified),
                       _sortHeader('Size', BrowserObjectSortField.size),
@@ -73,8 +91,7 @@ class ObjectTable extends StatelessWidget {
                       Expanded(
                           child: Align(
                               alignment: Alignment.centerLeft,
-                              child: _sortHeader(
-                                  'Name', BrowserObjectSortField.name))),
+                              child: name)),
                       SizedBox(
                           width: _modifiedWidth,
                           child: Align(

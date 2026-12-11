@@ -605,6 +605,7 @@ output_shapes! {
         "Size" => size optional scalar,
         "LastModified" => last_modified optional timestamp,
         "StorageClass" => storage_class optional enum_value,
+        "Owner" => owner optional project_owner,
     }
     project_common_prefix => CommonPrefix {
         "Prefix" => prefix optional scalar,
@@ -949,6 +950,13 @@ operations! {
         set_if_modified_since("IfModifiedSince", datetime);
         set_if_unmodified_since("IfUnmodifiedSince", datetime);
         set_checksum_mode("ChecksumMode", enumeration);
+        set_expected_bucket_owner("ExpectedBucketOwner", string);
+        set_response_cache_control("ResponseCacheControl", string);
+        set_response_content_disposition("ResponseContentDisposition", string);
+        set_response_content_encoding("ResponseContentEncoding", string);
+        set_response_content_language("ResponseContentLanguage", string);
+        set_response_content_type("ResponseContentType", string);
+        set_response_expires("ResponseExpires", datetime);
     } [customer] [stream];
     ["HeadObject" => head_object] {
         set_bucket("Bucket", string);
@@ -961,6 +969,7 @@ operations! {
         set_if_modified_since("IfModifiedSince", datetime);
         set_if_unmodified_since("IfUnmodifiedSince", datetime);
         set_checksum_mode("ChecksumMode", enumeration);
+        set_expected_bucket_owner("ExpectedBucketOwner", string);
     } [customer] [];
     ["DeleteObject" => delete_object] {
         set_bucket("Bucket", string);
@@ -1029,6 +1038,8 @@ operations! {
         set_start_after("StartAfter", string);
         set_max_keys("MaxKeys", integer);
         set_encoding_type("EncodingType", enumeration);
+        set_fetch_owner("FetchOwner", boolean);
+        set_expected_bucket_owner("ExpectedBucketOwner", string);
     } [] [{
         "IsTruncated" => is_truncated optional scalar,
         "KeyCount" => key_count optional scalar,

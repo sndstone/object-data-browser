@@ -314,28 +314,29 @@ class UploadBatch {
             ? 'unknown'
             : _failed > 0
                 ? 'failed'
-                : _cancelled
+                    : _cancelled && _completed < paths.length
                     ? 'cancelled'
                     : 'completed');
     onUpdate(result);
     return result;
   }
 
+  void stopQueuedFiles() {
+    if (_done || _cancelled) return;
+    _cancelled = true;
+    onUpdate(_snapshot());
+  }
+
   Future<void> control(String action) async {
-    if (_done) return;
     final child = _child;
+    if (_done || _cancelled || child == null || !_dispatching) return;
     if (action == 'cancel') {
-      _cancelled = true; // Stop queued files even on sequential engines.
-      onUpdate(_snapshot());
-      if (child == null || !child.canCancel || !_dispatching) return;
-    } else if (child == null || !_dispatching) {
-      return;
+      stopQueuedFiles();
+      if (!child.canCancel) return;
     }
     final result = switch (action) {
-      'pause' =>
-        await engine.pauseTransfer(engineId: engineId, jobId: child.id),
-      'resume' =>
-        await engine.resumeTransfer(engineId: engineId, jobId: child.id),
+      'pause' => await engine.pauseTransfer(engineId: engineId, jobId: child.id),
+      'resume' => await engine.resumeTransfer(engineId: engineId, jobId: child.id),
       _ => await engine.cancelTransfer(engineId: engineId, jobId: child.id),
     };
     consume(result);

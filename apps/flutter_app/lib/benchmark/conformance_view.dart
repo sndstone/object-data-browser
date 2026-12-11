@@ -39,6 +39,7 @@ class _ConformanceViewState extends State<ConformanceView> {
   Timer? _elapsedTimer;
   late final TextEditingController _baseName;
   late final TextEditingController _kmsKey;
+  late final TextEditingController _listLimits;
 
   ConformanceController get conformance => widget.controller.conformance;
 
@@ -47,6 +48,8 @@ class _ConformanceViewState extends State<ConformanceView> {
     super.initState();
     _baseName = TextEditingController(text: conformance.config.baseBucketName);
     _kmsKey = TextEditingController(text: conformance.config.kmsKeyId);
+    _listLimits = TextEditingController(
+        text: conformance.config.additionalListLimits.join(', '));
     final installed = widget.controller.engines
         .where((e) => e.available && ConformanceController.supportsEngine(e))
         .map((e) => e.id)
@@ -82,6 +85,7 @@ class _ConformanceViewState extends State<ConformanceView> {
     _elapsedTimer?.cancel();
     _baseName.dispose();
     _kmsKey.dispose();
+    _listLimits.dispose();
     super.dispose();
   }
 
@@ -282,6 +286,7 @@ class _ConformanceViewState extends State<ConformanceView> {
     final blocked =
         conformance.blockedReason(profile, widget.controller.engines);
     final running = conformance.running;
+    final listLimits = ConformanceConfig.parseListLimits(_listLimits.text);
     final children = <Widget>[
       _header(context, Icons.fact_check_outlined, 'S3 API conformance'),
       const SizedBox(height: 8),
@@ -365,6 +370,29 @@ class _ConformanceViewState extends State<ConformanceView> {
       const SizedBox(height: 16),
       Text('Stages and options', style: theme.textTheme.titleSmall),
       const SizedBox(height: 6),
+      Text('Additional max-keys values', style: theme.textTheme.titleSmall),
+      const SizedBox(height: 4),
+      TextField(
+        controller: _listLimits,
+        enabled: !running,
+        decoration: InputDecoration(
+          hintText: '8, 25',
+          errorText: listLimits == null ? 'Enter up to five integers from 0 to 1,000.' : null,
+          errorMaxLines: 3,
+        ),
+        onChanged: (value) {
+          final parsed = ConformanceConfig.parseListLimits(value);
+          if (parsed == null) {
+            setState(() {});
+          } else {
+            conformance.updateConfig(config.copyWith(additionalListLimits: parsed));
+          }
+        },
+      ),
+      const SizedBox(height: 4),
+      Text('Up to five comma-separated limits (0–1,000). Boundary tests always run.',
+          style: theme.textTheme.bodySmall),
+      const SizedBox(height: 8),
       AppSwitchTile(
         key: const ValueKey('conformance-object-lock'),
         value: config.includeObjectLock,
@@ -451,7 +479,7 @@ class _ConformanceViewState extends State<ConformanceView> {
       Wrap(spacing: 8, runSpacing: 8, children: [
         FilledButton.icon(
           key: const ValueKey('conformance-run'),
-          onPressed: running || blocked != null || profile == null
+          onPressed: running || blocked != null || profile == null || listLimits == null
               ? null
               : () async {
                   final report = await conformance.start(
@@ -551,7 +579,8 @@ class _ConformanceViewState extends State<ConformanceView> {
             child: Text(
               '${engine.engineId}: ${engine.count(ConformanceStatus.pass)} pass, '
               '${engine.count(ConformanceStatus.fail)} fail, '
-              '${engine.count(ConformanceStatus.warn)} deviation, '
+              '${engine.count(ConformanceStatus.warn)} with variance, '
+              '${engine.count(ConformanceStatus.rejected)} rejected, '
               '${engine.count(ConformanceStatus.unsupported)} unsupported',
               style: theme.textTheme.bodySmall,
             ),
@@ -802,12 +831,11 @@ class _ConformanceViewState extends State<ConformanceView> {
 
   bool _matchesFilter(ConformanceCheckResult check) => switch (_filter) {
         _ResultFilter.all => true,
-        _ResultFilter.problems =>
-          check.status == ConformanceStatus.fail ||
-              check.status == ConformanceStatus.error,
+        _ResultFilter.problems => check.status.isLoss,
         _ResultFilter.deviations => check.status == ConformanceStatus.warn,
         _ResultFilter.unsupported =>
-          check.status == ConformanceStatus.unsupported,
+          check.status == ConformanceStatus.unsupported ||
+              check.status == ConformanceStatus.rejected,
         _ResultFilter.skipped => check.status == ConformanceStatus.skipped,
       };
 
@@ -909,8 +937,7 @@ class _ConformanceViewState extends State<ConformanceView> {
       for (final id in allIds)
         if (report.engines.any((e) {
           final status = e.check(id)?.status;
-          return status == ConformanceStatus.fail ||
-              status == ConformanceStatus.error ||
+          return status?.isLoss == true ||
               status == ConformanceStatus.warn;
         }))
           id,
@@ -1015,8 +1042,9 @@ class _ConformanceViewState extends State<ConformanceView> {
                     6: FixedColumnWidth(108),
                     7: FixedColumnWidth(82),
                     8: FixedColumnWidth(72),
-                    9: FixedColumnWidth(140),
-                    10: FixedColumnWidth(110),
+                    9: FixedColumnWidth(82),
+                    10: FixedColumnWidth(140),
+                    11: FixedColumnWidth(110),
                   },
                   border: TableBorder(
                       horizontalInside: BorderSide(color: theme.dividerColor)),
@@ -1028,8 +1056,9 @@ class _ConformanceViewState extends State<ConformanceView> {
                           style: theme.textTheme.titleSmall)),
                       _cell(Text('Pass', style: theme.textTheme.titleSmall)),
                       _cell(Text('Fail', style: theme.textTheme.titleSmall)),
-                      _cell(Text('Deviation',
+                      _cell(Text('Variance',
                           style: theme.textTheme.titleSmall)),
+                      _cell(Text('Rejected', style: theme.textTheme.titleSmall)),
                       _cell(Text('Unsupported',
                           style: theme.textTheme.titleSmall)),
                       _cell(Text('Skipped', style: theme.textTheme.titleSmall)),
@@ -1062,6 +1091,8 @@ class _ConformanceViewState extends State<ConformanceView> {
                         _cell(Text('${engine.count(ConformanceStatus.fail)}',
                             style: theme.textTheme.bodySmall)),
                         _cell(Text('${engine.count(ConformanceStatus.warn)}',
+                            style: theme.textTheme.bodySmall)),
+                        _cell(Text('${engine.count(ConformanceStatus.rejected)}',
                             style: theme.textTheme.bodySmall)),
                         _cell(Text(
                             '${engine.count(ConformanceStatus.unsupported)}',
@@ -1311,6 +1342,7 @@ class _ConformanceViewState extends State<ConformanceView> {
     final (icon, color) = switch (status) {
       ConformanceStatus.pass => (Icons.check_circle, scheme.primary),
       ConformanceStatus.fail => (Icons.cancel, scheme.error),
+      ConformanceStatus.rejected => (Icons.not_interested, scheme.error),
       ConformanceStatus.error => (Icons.error, scheme.error),
       ConformanceStatus.warn => (Icons.info, scheme.tertiary),
       ConformanceStatus.unsupported => (Icons.block, scheme.onSurfaceVariant),

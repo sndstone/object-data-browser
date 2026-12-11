@@ -96,9 +96,11 @@ jobs:
         with:
           path: .tmp/toolchains
           key: toolchains-${{ runner.os }}-${{ matrix.arch }}-${{ hashFiles('.flutter-version', 'scripts/bootstrap.*') }}
-      - name: Build Windows MSI
+      - name: Build Windows packages
         shell: pwsh
-        run: .\scripts\build.ps1 -Platform windows -Arch ${{ matrix.arch }} -Installer msi
+        run: |
+          $Installer = if ('${{ matrix.arch }}' -eq 'x64') { 'all' } else { 'msi' }
+          .\scripts\build.ps1 -Platform windows -Arch ${{ matrix.arch }} -Installer $Installer
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'

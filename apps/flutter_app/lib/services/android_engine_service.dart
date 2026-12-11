@@ -105,7 +105,7 @@ class AndroidEngineService
           id: value['id'] as String? ?? 'android',
           label: value['label'] as String? ?? 'Android Engine',
           language: value['language'] as String? ?? 'native',
-          version: value['version'] as String? ?? '2.4.0',
+          version: value['version'] as String? ?? '2.4.1',
           available: value['available'] as bool? ?? true,
           desktopSupported: false,
           mobileSupported: true,
@@ -1044,6 +1044,8 @@ class AndroidEngineService
       final scope = ActionScope.current;
       scope?.check();
       final portable = _storage.handles(method, params);
+      final portableTransfer = portable &&
+          (method == 'startUpload' || method == 'startDownload');
       var completed = false;
       void Function()? releaseCancellation;
       if (scope != null) {
@@ -1072,8 +1074,10 @@ class AndroidEngineService
             );
       Object? result;
       try {
-        result = scope != null ? await scope.wait(pending) : await pending;
-        scope?.check();
+        result = scope != null && !portableTransfer
+            ? await scope.wait(pending)
+            : await pending;
+        if (!portableTransfer) scope?.check();
       } finally {
         completed = true;
         releaseCancellation?.call();

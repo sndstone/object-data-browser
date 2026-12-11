@@ -953,3 +953,24 @@ def test_history_raw_order_decodes_keys_once(pyengine):
     client.list_object_versions.side_effect = page
     workflow = pyengine._advanced_module().Workflows(pyengine)
     assert [v['sourceVersionId'] for v in workflow.versions(client, 'bucket')] == ['delete+%2F', 'content']
+
+
+def test_header_patch_preserves_unspecified_headers_and_metadata(pyengine):
+    head = {
+        'ContentType': 'application/octet-stream',
+        'CacheControl': 'public',
+        'ContentLanguage': 'en',
+        'Metadata': {'owner': 'test'},
+    }
+    patched = pyengine._copy_options(head, {'headers': {
+        'Cache-Control': '',
+        'Content-Language': 'nl',
+        'Content-Disposition': 'attachment',
+        'Expires': 'Thu, 01 Jan 2037 00:00:00 GMT',
+    }})
+    assert patched['Metadata'] == {'owner': 'test'}
+    assert patched['ContentType'] == 'application/octet-stream'
+    assert patched['ContentLanguage'] == 'nl'
+    assert patched['ContentDisposition'] == 'attachment'
+    assert patched['Expires'].isoformat() == '2037-01-01T00:00:00+00:00'
+    assert 'CacheControl' not in patched

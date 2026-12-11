@@ -6,7 +6,7 @@ typedef _VersionEntry = (String, String?, bool);
 extension _Teardown on S3ConformanceSuite {
   Future<void> _teardownPhase() async {
     final failures = _run.checks.any((check) =>
-        check.status == ConformanceStatus.fail || check.status == ConformanceStatus.error);
+        check.status.isLoss);
     final retain = config.retainBucketsOnFailure && failures;
     final deleted = <String>[];
     final retained = <String>[];
