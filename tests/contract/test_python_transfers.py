@@ -193,7 +193,7 @@ def test_upload_clamps_s3_part_size_and_allows_small_final_part(pyengine, monkey
 def test_upload_validates_s3_limits_before_client_creation(pyengine, monkeypatch, profile, size, chunk, allowed):
     class Validated(Exception):
         pass
-    monkeypatch.setattr(Path, 'stat', lambda _: SimpleNamespace(st_size=size))
+    monkeypatch.setattr(pyengine, '_source_snapshot', lambda _: (0, 0, size, 0, 0))
     client_factory = Mock(side_effect=Validated)
     monkeypatch.setattr(pyengine, '_build_client', client_factory)
     if allowed:
