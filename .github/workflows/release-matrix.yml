@@ -103,11 +103,15 @@ jobs:
           .\scripts\build.ps1 -Platform windows -Arch ${{ matrix.arch }} -Installer $Installer
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.13'
+          python-version: '3.12'
+          architecture: x64
       - name: Qualify final Windows runtimes
         shell: pwsh
         run: |
-          python -m pip install pytest -r engines/python/requirements.txt -c engines/python/constraints.txt
+          # Match the staged Python ABI, including on Windows ARM64.
+          # The verifier uses the package's own installed dependencies.
+          python -m pip install pytest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/verify-staged-engines.py apps/flutter_app/build/windows/${{ matrix.arch }}/runner/Release/engines --contracts
       - uses: actions/upload-artifact@v4
         with:

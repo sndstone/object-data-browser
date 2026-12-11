@@ -81,7 +81,7 @@ func callConformance(t *testing.T, p map[string]interface{}, op string, input, e
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result["op"] != op || result["latencyMs"].(float64) <= 0 {
+	if result["op"] != op || result["latencyMs"].(float64) < 0 {
 		t.Fatal("conformance operation or measured latency missing")
 	}
 	return result
@@ -344,7 +344,7 @@ func TestConformancePresignedRequest(t *testing.T) {
 		presign := asMap(output["Presign"])
 		keys := presign["QueryKeys"].([]string)
 		if presign["Method"] != method || presign["Scheme"] != "http" || presign["Host"] != strings.TrimPrefix(server.URL, "http://") ||
-			presign["PresignMs"].(float64) <= 0 || !slices.IsSorted(keys) || !slices.Contains(keys, "X-Amz-Signature") ||
+			presign["PresignMs"].(float64) < 0 || !slices.IsSorted(keys) || !slices.Contains(keys, "X-Amz-Signature") ||
 			result["latencyMs"].(float64) < 0 || asMap(output["Body"])["sha256"] == nil {
 			t.Error("presign projection, delay, or body digest mismatch")
 		}

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,9 +21,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -798,6 +801,7 @@ func testGCSResumableFailureCancellationAndSourceIdentity(t *testing.T, inProces
 			if err := os.WriteFile(path, agePlaintext(2*1024*1024+7), 0o600); err != nil {
 				t.Fatal(err)
 			}
+			var replacementBlocked atomic.Bool
 			switch failure {
 			case "retry-budget":
 				f.failAlways = true
@@ -810,7 +814,12 @@ func testGCSResumableFailureCancellationAndSourceIdentity(t *testing.T, inProces
 						t.Error(err)
 					}
 					if err := os.Rename(replacement, path); err != nil {
-						t.Error(err)
+						// Go opens the source without delete sharing on Windows.
+						if runtime.GOOS == "windows" && errors.Is(err, os.ErrPermission) {
+							replacementBlocked.Store(true)
+						} else {
+							t.Error(err)
+						}
 					}
 				}
 			case "source-edited":
@@ -823,6 +832,12 @@ func testGCSResumableFailureCancellationAndSourceIdentity(t *testing.T, inProces
 			_, err, _ := captureDownloadEvents(t, func() (map[string]interface{}, error) {
 				return f.call("startUpload", map[string]interface{}{"filePaths": []interface{}{path}, "multipartThresholdMiB": 1, "multipartChunkMiB": 1})
 			})
+			if replacementBlocked.Load() {
+				if err != nil || f.cancelled != 0 {
+					t.Fatalf("unchanged source did not complete: cancelled=%d err=%v", f.cancelled, err)
+				}
+				return
+			}
 			if err == nil || f.cancelled != 1 {
 				t.Fatalf("failed session not cancelled: cancelled=%d err=%v", f.cancelled, err)
 			}

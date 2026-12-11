@@ -1917,10 +1917,17 @@ def _publish_no_replace(source: Path, destination: Path):
     os.link(source, destination)
 
 
+def _file_snapshot(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _source_snapshot(path):
-    stat = path.stat()
-    return tuple(getattr(stat, field, None) for field in
-                 ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
+    if os.name == 'nt':
+        # Windows CPython can report creation time for stat(path) and change
+        # time for fstat(fd). Use handle metadata for the full snapshot.
+        with path.open('rb') as handle:
+            return _file_snapshot(os.fstat(handle.fileno()))
+    return _file_snapshot(path.stat())
 
 
 def _verify_source(path, snapshot):
@@ -3516,10 +3523,13 @@ class _AgeFilePart(_FilePart):
         self.cached_index, self.cached_chunk = None, b''
 
     def _check_source(self):
-        _verify_source(self.path, self.snapshot)
-        stat = os.fstat(self.handle.fileno())
-        if tuple(getattr(stat, field, None) for field in
-                 ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')) != self.snapshot:
+        current = _file_snapshot(self.path.stat())
+        opened = _file_snapshot(os.fstat(self.handle.fileno()))
+        # The open handle checks change time. Comparing the other fields
+        # also checks path identity without reopening the file for every read.
+        if os.name == 'nt':
+            current = current[:4] + opened[4:]
+        if current != self.snapshot or opened != self.snapshot:
             raise SidecarError('object_conflict', 'Upload source changed; transfer stopped before completion.')
 
     def seek(self, offset, whence=0):
