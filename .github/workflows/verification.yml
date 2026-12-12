@@ -192,3 +192,7 @@ jobs:
         if: runner.os == 'Windows' && matrix.engine == 'go'
         run: go test ./...
         working-directory: engines/go
+      - name: Check Java on Windows
+        if: runner.os == 'Windows' && matrix.engine == 'java'
+        shell: bash
+        run: bash apps/flutter_app/android/gradlew -p engines/java test --no-daemon

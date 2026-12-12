@@ -14,6 +14,7 @@ dependencies {
     implementation("software.amazon.awssdk:ssooidc")
     implementation("software.amazon.awssdk:apache-client")
     implementation("com.fasterxml.jackson.core:jackson-databind:2.19.2")
+    implementation("net.java.dev.jna:jna-platform:5.18.1")
 }
 
 application {

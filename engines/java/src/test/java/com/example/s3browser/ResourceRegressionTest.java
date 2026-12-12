@@ -177,6 +177,7 @@ final class ResourceRegressionTest {
                 // All parts read the same handle even when the pathname is replaced.
                 Files.move(path, old);
                 Files.writeString(path, "replaced");
+                Files.setLastModifiedTime(path, snapshot.modified());
                 try (var stream = new FilePartStream(source.channel, 0, snapshot.size(), () -> {})) {
                     check(new String(stream.readAllBytes()).equals("original"), "Stable handle survives path replacement");
                 }

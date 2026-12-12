@@ -63,7 +63,8 @@ Future<void> _tap(WidgetTester tester, String text) async {
 // Key-file work is real file and isolate I/O whose continuations run in the
 // test zone, so alternate real time with frame pumps until it lands.
 Future<void> _wait(WidgetTester tester, bool Function() ready) async {
-  for (var i = 0; i < 500 && !ready(); i++) {
+  final elapsed = Stopwatch()..start();
+  while (!ready() && elapsed.elapsed < const Duration(seconds: 20)) {
     await tester.pump(const Duration(milliseconds: 10));
     await tester
         .runAsync(() => Future<void>.delayed(const Duration(milliseconds: 10)));
