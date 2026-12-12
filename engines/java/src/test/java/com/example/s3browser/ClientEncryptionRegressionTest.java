@@ -216,10 +216,11 @@ final class ClientEncryptionRegressionTest {
     }
 
     private static void ciphertextSizeValidation() throws Exception {
-        Path source = Files.createTempFile("odb-age-size-", ".bin");
+        Path directory = Files.createTempDirectory("odb-age-size-");
+        Path source = directory.resolve("source.bin");
         try {
             // Plaintext fits exactly 10,000 minimum-size parts; age overhead needs more.
-            try (var sparse = new RandomAccessFile(source.toFile(), "rw")) { sparse.setLength(5L * 1024 * 1024 * 10000); }
+            TransferRegressionTest.createSparseFixture(source, 5L * 1024 * 1024 * 10000);
             var p = option(vectors().get(0), true);
             p.putObject("profile").put("endpointUrl", "invalid endpoint").put("accessKey", "test").put("secretKey", "test");
             p.put("bucketName", "bucket").put("multipartThresholdMiB", 1).put("multipartChunkMiB", 5);
@@ -229,7 +230,10 @@ final class ClientEncryptionRegressionTest {
             catch (java.lang.reflect.InvocationTargetException error) {
                 check(error.getCause().getMessage().contains("10,000-part limits"), "Ciphertext size validated before client creation");
             }
-        } finally { Files.delete(source); }
+        } finally {
+            Files.deleteIfExists(source);
+            Files.delete(directory);
+        }
     }
     static void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
 }

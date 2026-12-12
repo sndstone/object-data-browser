@@ -1,6 +1,9 @@
 package com.example.s3browser;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.*;
 import java.util.Comparator;
 
@@ -26,9 +29,7 @@ public final class TransferRegressionTest {
     private static void validationBeforeClientCreation() throws Exception {
         try (Directory directory = new Directory()) {
             Path file = directory.path.resolve("oversized");
-            try (var sparse = new java.io.RandomAccessFile(file.toFile(), "rw")) {
-                sparse.setLength(5L * 1024 * 1024 * 10000 + 1);
-            }
+            createSparseFixture(file, 5L * 1024 * 1024 * 10000 + 1);
             var params = JSON.createObjectNode();
             params.putObject("profile").put("endpointUrl", "not a valid endpoint")
                 .put("accessKey", "test").put("secretKey", "test");
@@ -44,6 +45,15 @@ public final class TransferRegressionTest {
                 check(error.getCause().getMessage().contains("10,000-part limits"), "Validation precedes client creation");
             }
         }
+    }
+
+    static void createSparseFixture(Path file, long size) throws IOException {
+        // Mark the file sparse before extending it on Windows.
+        try (var channel = FileChannel.open(file, StandardOpenOption.CREATE_NEW,
+                StandardOpenOption.WRITE, StandardOpenOption.SPARSE)) {
+            channel.write(ByteBuffer.wrap(new byte[1]), size - 1);
+        }
+        check(Files.size(file) == size, "Wrong sparse fixture size");
     }
 
     private static void check(boolean condition, String message) {
