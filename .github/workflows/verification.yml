@@ -196,3 +196,6 @@ jobs:
         if: runner.os == 'Windows' && matrix.engine == 'java'
         shell: bash
         run: bash apps/flutter_app/android/gradlew -p engines/java test --no-daemon
+      - name: Check Raw Rust connection refusal on Windows
+        if: runner.os == 'Windows' && matrix.engine == 'rust-raw'
+        run: python -m pytest tests/contract/test_rust_raw_emulator.py -q -k connection_refused_reports_before_send
