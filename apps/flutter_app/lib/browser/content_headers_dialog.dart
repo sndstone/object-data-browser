@@ -1,65 +1,134 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
+
 import '../widgets/app_form_dialog.dart';
+import '../widgets/app_select_field.dart';
 
 class ContentHeadersDialog extends StatefulWidget {
-  const ContentHeadersDialog({super.key, required this.headers, this.onSave});
+  const ContentHeadersDialog({
+    super.key,
+    required this.headers,
+    required this.onSave,
+    required this.azure,
+    this.objectCount = 1,
+  });
+
   final Map<String, String> headers;
-  final Future<void> Function(Map<String, String>)? onSave;
+  final Future<void> Function(Map<String, String>) onSave;
+  final bool azure;
+  final int objectCount;
+
   @override
   State<ContentHeadersDialog> createState() => _ContentHeadersDialogState();
 }
 
+enum _HeaderChange { keep, set, remove }
+
 class _ContentHeadersDialogState extends State<ContentHeadersDialog> {
-  static const names = ['Content-Type', 'Cache-Control', 'Content-Disposition'];
-  late final fields = {
-    for (final name in names)
-      name: TextEditingController(
-          text: widget.headers.entries
-                  .where((e) => e.key.toLowerCase() == name.toLowerCase())
-                  .firstOrNull
-                  ?.value ??
-              '')
+  late final _fields = {
+    for (final name in [
+      'Content-Type',
+      'Cache-Control',
+      'Content-Disposition',
+      'Content-Encoding',
+      'Content-Language',
+      if (!widget.azure) 'Expires',
+    ])
+      name: TextEditingController(text: _initialValue(name)),
   };
-  late final initial = fields.map((k, v) => MapEntry(k, v.text));
-  @override
-  void initState() {
-    super.initState();
-    initial;
+  final _changes = <String, _HeaderChange>{};
+
+  String _initialValue(String name) {
+    final value = widget.headers.entries
+            .where((entry) => entry.key.toLowerCase() == name.toLowerCase())
+            .firstOrNull
+            ?.value ??
+        '';
+    final date = name == 'Expires' ? DateTime.tryParse(value) : null;
+    return date == null ? value : HttpDate.format(date.toUtc());
   }
 
   @override
   void dispose() {
-    for (final field in fields.values) {
+    for (final field in _fields.values) {
       field.dispose();
     }
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final valid =
-        fields.values.every((c) => !c.text.contains(RegExp(r'[\r\n]')));
-    return AppFormDialog<Map<String, String>>(
-      title: 'Content headers',
-      valid: valid,
-      dirty: fields.entries.any((e) => e.value.text != initial[e.key]),
-      value: () => fields.map((k, v) => MapEntry(k, v.text)),
-      onSave: widget.onSave,
-      submitLabel: 'Apply',
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        for (final entry in fields.entries)
-          Padding(
-              padding: const EdgeInsets.only(bottom: 16),
-              child: TextField(
-                  controller: entry.value,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: InputDecoration(labelText: entry.key),
-                  onChanged: (_) => setState(() {}))),
-        const Text(
-            'Other headers, access permissions and Object Lock settings are preserved. Clear a value to remove it. S3 applies changes by copying to the same object key.'),
-        if (!valid) const Text('Header values cannot contain line breaks.'),
-      ]),
-    );
+  String? _error(String name, String value) {
+    if (value.trim().isEmpty) return 'Enter a value or choose Remove.';
+    if (RegExp(r'[\x00-\x1f\x7f]').hasMatch(value)) {
+      return 'Use a single line without control characters.';
+    }
+    if (name == 'Expires') {
+      try {
+        HttpDate.parse(value.trim());
+      } on HttpException {
+        return 'Enter an HTTP date, for example Wed, 21 Oct 2026 07:28:00 GMT.';
+      }
+    }
+    return null;
   }
+
+  @override
+  Widget build(BuildContext context) => AppFormDialog<Map<String, String>>(
+        title: widget.objectCount == 1
+            ? 'Edit content headers'
+            : 'Edit headers on ${widget.objectCount} objects',
+        valid: _changes.values.any((change) => change != _HeaderChange.keep) &&
+            _changes.entries.every((entry) =>
+                entry.value != _HeaderChange.set ||
+                _error(entry.key, _fields[entry.key]!.text) == null),
+        dirty: _changes.values.any((change) => change != _HeaderChange.keep),
+        value: () => {
+          for (final entry in _changes.entries)
+            if (entry.value != _HeaderChange.keep)
+              entry.key: entry.value == _HeaderChange.remove
+                  ? ''
+                  : _fields[entry.key]!.text.trim(),
+        },
+        onSave: widget.onSave,
+        submitLabel: 'Apply changes',
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          const Text(
+              'Choose which headers to set or remove. Keep preserves each object’s current value.'),
+          if (!widget.azure)
+            const Text(
+                'S3 applies header edits by copying to the same key. This may create a version.'),
+          const SizedBox(height: 12),
+          for (final entry in _fields.entries) ...[
+            AppSelectField<_HeaderChange>(
+              decoration: InputDecoration(labelText: entry.key),
+              value: _changes[entry.key] ?? _HeaderChange.keep,
+              items: const [
+                AppSelectItem(value: _HeaderChange.keep, label: 'Keep'),
+                AppSelectItem(value: _HeaderChange.set, label: 'Set value'),
+                AppSelectItem(value: _HeaderChange.remove, label: 'Remove'),
+              ],
+              onChanged: (value) =>
+                  setState(() => _changes[entry.key] = value!),
+            ),
+            if (_changes[entry.key] == _HeaderChange.set ||
+                (_changes[entry.key] != _HeaderChange.remove &&
+                    entry.value.text.isNotEmpty))
+              TextField(
+                controller: entry.value,
+                readOnly: _changes[entry.key] != _HeaderChange.set,
+                onChanged: (_) => setState(() {}),
+                autocorrect: false,
+                enableSuggestions: false,
+                decoration: InputDecoration(
+                  labelText: '${entry.key} value',
+                  errorText: _changes[entry.key] == _HeaderChange.set
+                      ? _error(entry.key, entry.value.text)
+                      : null,
+                ),
+              ),
+            const SizedBox(height: 12),
+          ],
+        ]),
+      );
 }

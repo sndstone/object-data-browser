@@ -24,7 +24,13 @@ Future<void> main(List<String> args) async {
   final engines = options['engine'] ?? const [];
   if (profilePath == null || engines.isEmpty) {
     stderr.writeln('Usage: --profile <file> --engine <id=command> [--engine ...] '
-        '[--base name] [--out dir] [--no-lock] [--no-compliance] [--no-ssec] [--retain]');
+        '[--base name] [--out dir] [--max-keys 8,25] [--no-lock] [--no-compliance] [--no-ssec] [--retain]');
+    exitCode = 64;
+    return;
+  }
+  final limits = ConformanceConfig.parseListLimits(options['max-keys']?.join(',') ?? '');
+  if (limits == null) {
+    stderr.writeln('Use up to five comma-separated max-keys values from 0 to 1,000.');
     exitCode = 64;
     return;
   }
@@ -37,6 +43,7 @@ Future<void> main(List<String> args) async {
     includeShortCompliance: !options.containsKey('no-compliance'),
     includeSseC: !options.containsKey('no-ssec'),
     retainBucketsOnFailure: options.containsKey('retain'),
+    additionalListLimits: limits,
   );
   final invalid = ConformanceConfig.validateBaseName(config.baseBucketName);
   if (invalid != null) {

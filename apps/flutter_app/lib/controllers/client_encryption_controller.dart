@@ -925,8 +925,6 @@ extension AppControllerClientEncryption on AppController {
     final batch = DownloadBatch(
         id: id,
         keys: keys,
-        engine: _engineService,
-        engineId: engine,
         dispatch: (key) async {
           if (clientRuleFor(key, profile: profile, bucket: bucket) != null &&
               key.endsWith('.age')) {
@@ -963,9 +961,11 @@ extension AppControllerClientEncryption on AppController {
       }
     };
     _downloadBatch = batch;
+    final release = ActionScope.current?.onCancel(batch.stopQueuedFiles);
     try {
       await batch.run();
     } finally {
+      release?.call();
       _downloadBatch = null;
       _notifyEncryptionChanged();
     }

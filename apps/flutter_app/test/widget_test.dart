@@ -276,9 +276,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(controller.objectSortDescending, true);
     expect(find.text('Bucket config'), findsOneWidget);
-    // Diagnostic views live in the inspector's overflow menu.
-    await tester.tap(find.byTooltip('More inspector views'));
-    await tester.pumpAndSettle();
+    // The full tab set fits in the bottom-docked inspector at this width.
     expect(find.text('Events & Debug'), findsOneWidget);
     await tester.tap(find.text('Events & Debug'));
     await tester.pumpAndSettle();
@@ -287,8 +285,46 @@ void main() {
     await tester.tap(find.widgetWithText(OutlinedButton, 'View tools'));
     await tester.pumpAndSettle();
     expect(find.byIcon(Icons.create_new_folder_outlined), findsWidgets);
-    expect(find.text('Select all loaded objects'), findsOneWidget);
+    await tester.tap(find.byTooltip('Select all matching loaded objects'));
+    await tester.pumpAndSettle();
+    expect(controller.objectSelection.keys, isNotEmpty);
+    await tester.tap(find.byTooltip('Clear checked objects'));
+    await tester.pumpAndSettle();
+    expect(controller.objectSelection.keys, isEmpty);
     expect(find.text('Show loaded rows'), findsOneWidget);
+  });
+
+  testWidgets('a fast inspector drag updates both panel widths in the same frame',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(1800, 1000));
+    final controller = await _buildController();
+    controller.settings = controller.settings.copyWith(
+      browserInspectorLayout: BrowserInspectorLayout.right,
+      browserInspectorVisible: true,
+    );
+    await tester.pumpWidget(_browserApp(controller,
+        size: const Size(1800, 1000), compact: false));
+    await tester.pumpAndSettle();
+    final handle = find.byKey(const ValueKey('browser-inspector-resize'));
+    final list = find.byKey(const ValueKey('object-panel-list'));
+    final search = find.byKey(const ValueKey('object-search'));
+    final upload = find.byKey(const ValueKey('object-upload-button'));
+    final view = find.byKey(const ValueKey('object-view-tools'));
+    final gesture = await tester.startGesture(tester.getCenter(handle));
+    await gesture.moveBy(const Offset(-24, 0));
+    await tester.pump();
+    final beforeHandle = tester.getCenter(handle).dx;
+    final beforeList = tester.getSize(list).width;
+    final beforeY = [search, upload, view].map((f) => tester.getCenter(f).dy).toList();
+    await gesture.moveBy(const Offset(-170, 0));
+    await tester.pump();
+    expect(tester.getCenter(handle).dx, closeTo(beforeHandle - 170, 2));
+    expect(tester.getSize(list).width, closeTo(beforeList - 170, 2));
+    expect([search, upload, view].map((f) => tester.getCenter(f).dy), beforeY);
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('event log nests independent files beneath one parent upload',

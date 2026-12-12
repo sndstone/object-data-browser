@@ -16,6 +16,7 @@ mod benchmark_runtime;
 mod benchmark_backend;
 use benchmark::*;
 mod transfer_workers;
+mod transfer_cancel;
 mod source_snapshot;
 mod delete_all;
 mod download_destination;
@@ -63,7 +64,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-const ENGINE_VERSION: &str = "2.4.0";
+const ENGINE_VERSION: &str = "2.4.1";
 
 const SUPPORTED_METHODS: &[&str] = &[
     "health",
@@ -353,11 +354,20 @@ async fn dispatch_request(request: Request) -> SidecarResult {
         "moveObject" => Box::pin(move_object(request.params)).await,
         "deleteObjects" => Box::pin(delete_objects(request.params)).await,
         "deleteObjectVersions" => Box::pin(delete_object_versions(request.params)).await,
-        "startUpload" => Box::pin(start_upload(request.params)).await,
-        "startDownload" => Box::pin(start_download(request.params)).await,
-        "pauseTransfer" | "resumeTransfer" | "cancelTransfer" => Err(SidecarError::new(
+        "startUpload" | "startDownload" => {
+            let upload = request.method == "startUpload";
+            let (direction, field) = if upload { ("upload", "filePaths") } else { ("download", "keys") };
+            let count = request.params[field].as_array().map_or(0, Vec::len);
+            let work = async move {
+                if upload { Box::pin(start_upload(request.params)).await }
+                else { Box::pin(start_download(request.params)).await }
+            };
+            Box::pin(transfer_cancel::run(direction, count, emit_transfer_event, work)).await
+        }
+        "cancelTransfer" => transfer_cancel::request(&request.params),
+        "pauseTransfer" | "resumeTransfer" => Err(SidecarError::new(
             "unsupported_feature",
-            "Interactive transfer control is unavailable in the sequential Rust engine.",
+            "The Rust engine does not support pausing or resuming transfers.",
         )),
         "generatePresignedUrl" => Box::pin(generate_presigned_url(request.params)).await,
         "runPutTestData" => Box::pin(run_put_test_data(request.params)).await,
@@ -1377,12 +1387,16 @@ impl TransferProgress {
         self.emit("running", None);
     }
     fn emit(&self, status: &str, current_item: Option<String>) {
+        self.emit_progress(status, current_item, false);
+    }
+
+    fn emit_progress(&self, status: &str, current_item: Option<String>, force: bool) {
         let (bytes_transferred, parts_completed, items_completed, output_lines, current_item) = {
             let mut state = self.state.lock().unwrap();
             if current_item.is_some() {
                 state.current_item = current_item;
             }
-            if status == "running" && state.last_activity_emit.elapsed() < self.activity_interval {
+            if !force && status == "running" && state.last_activity_emit.elapsed() < self.activity_interval {
                 return;
             }
             state.last_activity_emit = Instant::now();
@@ -1563,7 +1577,8 @@ async fn upload_file_multipart(
         |part| parts.push(part),
     )
     .await
-    .and_then(|()| snapshot.check(path));
+    .and_then(|()| snapshot.check(path))
+    .and_then(|()| transfer_cancel::check());
     let complete_result = match result {
         Err(error) => Err(error),
         Ok(()) => {
@@ -1594,13 +1609,21 @@ async fn upload_file_multipart(
         }
     };
     if complete_result.is_err() {
-        let _ = client
+        let cleanup = client
             .abort_multipart_upload()
             .bucket(bucket_name)
             .key(key)
             .upload_id(&upload_id)
             .send()
             .await;
+        if complete_result.as_ref().is_err_and(|error| error.code == "transfer_cancelled")
+            && cleanup.is_err_and(|error| error.code() != Some("NoSuchUpload"))
+        {
+            return Err(SidecarError::new(
+                "transfer_cleanup_unknown",
+                "Upload stopped, but the provider did not confirm multipart cleanup.",
+            ));
+        }
     }
     complete_result
 }
@@ -1673,7 +1696,7 @@ async fn start_upload(params: Value) -> SidecarResult {
     }
     let client = build_client(&profile).await?;
     let concurrency = transfer_concurrency(&profile);
-    let job_id = format!("upload-{}", short_uuid());
+    let job_id = transfer_cancel::id("upload");
     let label = format!("Upload {} file(s) to {bucket_name}", paths.len());
     let strategy_label = transfer_strategy_label("upload", uses_multipart);
     let part_size_bytes = if parts_total > 0 {
@@ -1723,6 +1746,7 @@ async fn start_upload(params: Value) -> SidecarResult {
             .map(str::to_owned),
     );
     for (path, snapshot) in paths.iter().zip(&snapshots) {
+        transfer_cancel::check()?;
         snapshot.check(path)?;
         let default_name = path
             .file_name()
@@ -1790,6 +1814,7 @@ async fn start_upload(params: Value) -> SidecarResult {
             if client_encryption.is_some() {
                 request = request.content_length(file_size as i64);
             }
+            transfer_cancel::check()?;
             encryption_write!(request, &encryption)
                 .send()
                 .await
@@ -1805,7 +1830,7 @@ async fn start_upload(params: Value) -> SidecarResult {
                 .output_lines
                 .push(format!("Finished uploading {file_name}."));
         }
-        progress.emit("running", Some(file_name));
+        progress.emit_progress("running", Some(file_name), true);
     }
     let (bytes_transferred, items_completed, parts_completed, output_lines) = {
         let mut state = progress.state.lock().unwrap();
@@ -2021,7 +2046,7 @@ async fn start_download(params: Value) -> SidecarResult {
         }
     }
     let concurrency = transfer_concurrency(&profile);
-    let job_id = format!("download-{}", short_uuid());
+    let job_id = transfer_cancel::id("download");
     let label = format!("Download {} object(s) from {bucket_name}", keys.len());
     let strategy_label = transfer_strategy_label("download", uses_multipart);
     let part_size_bytes = if parts_total > 0 {
@@ -2066,6 +2091,7 @@ async fn start_download(params: Value) -> SidecarResult {
     let mut destination_index = DestinationIndex::new(&destination)
         .map_err(|e| SidecarError::new("invalid_config", e.to_string()))?;
     for key in &keys {
+        transfer_cancel::check()?;
         let staged = destination_index.stage()
             .map_err(|e| SidecarError::new("invalid_config", e.to_string()))?;
         let target = staged.0.clone();
@@ -2098,51 +2124,54 @@ async fn start_download(params: Value) -> SidecarResult {
             )
             .await?;
         } else {
-            let output = encryption_customer!(client
-                .get_object()
-                .bucket(&bucket_name)
-                .key(key)
-                .set_version_id(params["versionId"].as_str().map(str::to_owned))
-                .set_if_match(validators.get(key).cloned().flatten()), &encryption)
-                .send()
-                .await
-                .map_err(|error| object_encryption::read_error(error, encryption.customer()))?;
-            let mut file = tokio::fs::File::create(&target)
-                .await
-                .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
-            let mut body = output.body;
-            let mut object_bytes = 0_u64;
-            while let Some(chunk) = body
-                .try_next()
-                .await
-                .map_err(|error| SidecarError::new("engine_unavailable", error.to_string()))?
-            {
-                if object_bytes + chunk.len() as u64 > object_size {
-                    return Err(SidecarError::new(
-                        "object_conflict",
-                        "Oversized download body; partial file discarded.",
-                    ));
-                }
-                file.write_all(&chunk)
+            transfer_cancel::interrupt(async {
+                let output = encryption_customer!(client
+                    .get_object()
+                    .bucket(&bucket_name)
+                    .key(key)
+                    .set_version_id(params["versionId"].as_str().map(str::to_owned))
+                    .set_if_match(validators.get(key).cloned().flatten()), &encryption)
+                    .send()
+                    .await
+                    .map_err(|error| object_encryption::read_error(error, encryption.customer()))?;
+                let mut file = tokio::fs::File::create(&target)
                     .await
                     .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
-                object_bytes += chunk.len() as u64;
-                progress.note_activity();
-            }
-            if object_bytes != object_size {
-                return Err(SidecarError::new(
-                    "object_conflict",
-                    "Download size mismatch; partial file discarded.",
-                ));
-            }
-            file.flush()
-                .await
-                .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
-            {
-                let mut state = progress.state.lock().unwrap();
-                state.bytes_transferred += object_bytes;
-            }
-            progress.emit("running", Some(key.clone()));
+                let mut body = output.body;
+                let mut object_bytes = 0_u64;
+                while let Some(chunk) = body
+                    .try_next()
+                    .await
+                    .map_err(|error| SidecarError::new("engine_unavailable", error.to_string()))?
+                {
+                    if object_bytes + chunk.len() as u64 > object_size {
+                        return Err(SidecarError::new(
+                            "object_conflict",
+                            "Oversized download body; partial file discarded.",
+                        ));
+                    }
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
+                    object_bytes += chunk.len() as u64;
+                    progress.note_activity();
+                }
+                if object_bytes != object_size {
+                    return Err(SidecarError::new(
+                        "object_conflict",
+                        "Download size mismatch; partial file discarded.",
+                    ));
+                }
+                file.flush()
+                    .await
+                    .map_err(|error| SidecarError::new("invalid_config", error.to_string()))?;
+                {
+                    let mut state = progress.state.lock().unwrap();
+                    state.bytes_transferred += object_bytes;
+                }
+                progress.emit("running", Some(key.clone()));
+                Ok(())
+            }).await?;
         }
         tokio::fs::OpenOptions::new()
             .write(true)
@@ -2161,6 +2190,7 @@ async fn start_download(params: Value) -> SidecarResult {
         } else {
             key
         };
+        transfer_cancel::check()?;
         let final_path = staged
             .publish_with_index(
                 &mut destination_index,
@@ -2178,6 +2208,7 @@ async fn start_download(params: Value) -> SidecarResult {
                 .output_lines
                 .push(format!("Finished downloading {key}."));
         }
+        progress.emit_progress("running", Some(key.clone()), true);
     }
     let (bytes_transferred, items_completed, parts_completed, output_lines) = {
         let mut state = progress.state.lock().unwrap();
@@ -2834,40 +2865,13 @@ fn transfer_job(
         "partsTotal": parts_total,
         "canPause": false,
         "canResume": false,
-        "canCancel": false,
+        "canCancel": matches!(status, "queued" | "running") && transfer_cancel::current().is_some(),
         "outputLines": output_lines,
     })
 }
 
-fn transfer_control(params: &Value, action: &str) -> Value {
-    let job_id = params["jobId"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| format!("transfer-{}", short_uuid()));
-    transfer_job(
-        job_id,
-        format!("Transfer {action}"),
-        "transfer",
-        if action == "cancelled" { 1.0 } else { 0.0 },
-        action,
-        0,
-        0,
-        None,
-        None,
-        0,
-        0,
-        None,
-        None,
-        None,
-        false,
-        false,
-        false,
-        vec![format!("Transfer {action}.")],
-    )
-}
-
 fn emit_transfer_event(job: &Value) {
+    transfer_cancel::observe(job);
     let payload = json!({
         "event": "transferProgress",
         "job": job,

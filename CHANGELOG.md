@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.4.1 (Build 6) — Transfer cancellation and object administration
+
+- Cancel uploads and downloads from Jobs. Queued files stop, and the active transfer reports its final outcome after cleanup.
+- View and copy full S3 object and prefix URLs with custom ports and escaped keys.
+- Configure CORS, lifecycle rules, and bucket policies with templates or custom JSON. Edit content headers on one object or a checked selection.
+- Select all matching loaded objects or clear the checkboxes beside Name. The inspector resizes with the object list, and its tabs adapt to the available space.
+- S3 conformance exercises listing limits, owner headers, conditional requests, ranges, and response overrides. Accepted inputs that the endpoint ignores are recorded as compatibility losses.
+
 ## 2.4.0 (Build 5) — Rust Raw HTTP S3 Engine & Desktop S3 API Conformance Suite
 
 ### Engines

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -101,13 +102,26 @@ func TestUploadSourceRevalidationRejectsSameSizeEditAndReplacement(t *testing.T)
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer handle.Close()
+			defer func() { _ = handle.Close() }()
 			if err = verifyUploadSource(handle, path, prepared); err != nil {
 				t.Fatal(err)
 			}
 			if replace {
+				// Drop the first handle before renaming on Windows, where
+				// os.Open denies delete sharing, then reopen the original.
+				if runtime.GOOS == "windows" {
+					if err = handle.Close(); err != nil {
+						t.Fatal(err)
+					}
+				}
 				if err = os.Rename(path, path+".old"); err != nil {
 					t.Fatal(err)
+				}
+				if runtime.GOOS == "windows" {
+					handle, err = os.Open(path + ".old")
+					if err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			if err = os.WriteFile(path, []byte("MODIFIED"), 0600); err != nil {

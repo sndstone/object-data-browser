@@ -20,12 +20,12 @@ while IFS= read -r line; do
   case "$line" in
     *'"listObjects"'*|*'"listBuckets"'*|*'"copyObject"'*)
       printf '{"event":"listingStarted"}\n' ;;
-    *'"startUpload"'*)
+    *'"startUpload"'*|*'"startDownload"'*)
       upload_id=$rid
-      printf '{"event":"transferProgress","job":{"id":"upload-job","status":"running"}}\n' ;;
+      printf '{"event":"transferProgress","job":{"id":"upload-job","status":"running","canCancel":true}}\n' ;;
     *'"cancelTransfer"'*)
       printf '{"requestId":"%s","ok":true,"result":{}}\n' "$rid"
-      printf '{"requestId":"%s","ok":true,"result":{}}\n' "$upload_id" ;;
+      printf '{"requestId":"%s","ok":true,"result":{"status":"cancelled"}}\n' "$upload_id" ;;
     *) printf '{"requestId":"%s","ok":true,"result":{}}\n' "$rid" ;;
   esac
 done
@@ -109,6 +109,27 @@ done
       expect(host.liveProcessCount, 0);
       expect((await send('next', 'health')).payload['ok'], true);
     });
+
+    for (final method in ['startUpload', 'startDownload']) {
+      test('$method cancellation waits for its terminal response', () async {
+        final scope = ActionScope();
+        final started = Completer<void>();
+        final transfer = host.send(
+          executablePath: '/bin/sh',
+          arguments: [script],
+          request: {'requestId': method, 'method': method},
+          listingCancellation: scope,
+          concurrentControls: true,
+          onEvent: (_) => started.complete(),
+        );
+        await started.future.timeout(const Duration(seconds: 5));
+        scope.cancel();
+        final result = await transfer.timeout(const Duration(seconds: 3));
+        expect(result.payload['result'], {'status': 'cancelled'});
+        expect(host.liveProcessCount, 1);
+        expect(scope.outcomeUnknown, isFalse);
+      });
+    }
 
     test('cancels active and queued listings while preserving the upload owner',
         () async {

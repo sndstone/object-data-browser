@@ -1,6 +1,6 @@
 [package]
 name = "s3-browser-rust-engine"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 
 [dependencies]
@@ -29,6 +29,9 @@ tokio = { version = "1", features = ["full"] }
 url = "2"
 urlencoding = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 openssl = { version = "0.10", features = ["vendored"] }

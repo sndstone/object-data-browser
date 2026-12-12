@@ -1070,7 +1070,7 @@ func azureStartUpload(params map[string]interface{}) (result map[string]interfac
 		if secrets := clientEncryptionSecrets(params); len(secrets) > 0 {
 			job = redactEncryptionValues(redactEncryptionFields(job), secrets).(map[string]interface{})
 		}
-		emitTransferEvent(job)
+		reportTransfer(params, job)
 	}
 	ce, err := parseClientEncryption(params, true)
 	if err != nil {
@@ -1080,7 +1080,7 @@ func azureStartUpload(params map[string]interface{}) (result map[string]interfac
 	if err != nil {
 		return nil, err
 	}
-	ctx, err = encryptedAzureContext(params, p, ctx, false)
+	ctx, err = encryptedAzureContext(params, p, transferContext(params, ctx), false)
 	if err != nil {
 		return nil, err
 	}
@@ -1101,6 +1101,9 @@ func azureStartUpload(params map[string]interface{}) (result map[string]interfac
 	usesMultipart := false
 	sources := make(map[string]os.FileInfo, len(filePaths))
 	for _, filePath := range filePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		info, statErr := os.Stat(filePath)
 		if statErr != nil {
 			return nil, statErr
@@ -1123,7 +1126,7 @@ func azureStartUpload(params map[string]interface{}) (result map[string]interfac
 			partsTotal += int((storedSize + chosen - 1) / chosen)
 		}
 	}
-	jobID := fmt.Sprintf("upload-%d", time.Now().UnixNano())
+	jobID := transferID(params, "upload")
 	label := fmt.Sprintf("Upload %d file(s) to %s", len(filePaths), bucketName)
 	outputLines := []string{fmt.Sprintf("Queued %d file(s) for upload to %s.", len(filePaths), bucketName)}
 	bytesTransferred := int64(0)
@@ -1139,6 +1142,9 @@ func azureStartUpload(params map[string]interface{}) (result map[string]interfac
 	}
 	emitProgress(buildTransferJob(jobID, label, "upload", 0, "queued", bytesTransferred, totalBytes, transferStrategyLabel("upload", usesMultipart), filepath.Base(filePaths[0]), len(filePaths), itemsCompleted, partSize, partDone, partCount, true, false, true, append([]string{}, outputLines...)))
 	for _, filePath := range filePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		handle, openErr := os.Open(filePath)
 		if openErr != nil {
 			return nil, openErr
@@ -1222,16 +1228,22 @@ func azureStartUpload(params map[string]interface{}) (result map[string]interfac
 				blockListXML.WriteString("<Latest>" + blockID + "</Latest>")
 			}
 			blockListXML.WriteString("</BlockList>")
-			resp, commitErr := client.do(ctx, http.MethodPut, bucketName, targetKey, url.Values{"comp": []string{"blocklist"}}, map[string]string{
-				"Content-Type": "application/xml",
-			}, []byte(blockListXML.String()))
+			if err := ctx.Err(); err != nil {
+				handle.Close()
+				return nil, err
+			}
+			resp, commitErr := commitTransfer(ctx, func(commitCtx context.Context) (*http.Response, error) {
+				return client.do(commitCtx, http.MethodPut, bucketName, targetKey, url.Values{"comp": {"blocklist"}}, map[string]string{"Content-Type": "application/xml"}, []byte(blockListXML.String()))
+			})
 			if commitErr != nil {
 				handle.Close()
 				return nil, commitErr
 			}
 			drainAndClose(resp.Body)
 		} else {
-			response, uploadErr := client.doReader(ctx, http.MethodPut, bucketName, targetKey, nil, map[string]string{"x-ms-blob-type": "BlockBlob"}, fileSize, func() io.Reader { return io.NewSectionReader(source, 0, fileSize) })
+			response, uploadErr := commitTransfer(ctx, func(commitCtx context.Context) (*http.Response, error) {
+				return client.doReader(commitCtx, http.MethodPut, bucketName, targetKey, nil, map[string]string{"x-ms-blob-type": "BlockBlob"}, fileSize, func() io.Reader { return io.NewSectionReader(source, 0, fileSize) })
+			})
 			if response != nil {
 				drainAndClose(response.Body)
 			}
@@ -1260,7 +1272,7 @@ func azureStartDownload(params map[string]interface{}) (result map[string]interf
 		if secrets := clientEncryptionSecrets(params); len(secrets) > 0 {
 			job = redactEncryptionValues(redactEncryptionFields(job), secrets).(map[string]interface{})
 		}
-		emitTransferEvent(job)
+		reportTransfer(params, job)
 	}
 	ce, err := parseClientEncryption(params, false)
 	if err != nil {
@@ -1270,7 +1282,7 @@ func azureStartDownload(params map[string]interface{}) (result map[string]interf
 	if err != nil {
 		return nil, err
 	}
-	ctx, err = encryptedAzureContext(params, p, ctx, false)
+	ctx, err = encryptedAzureContext(params, p, transferContext(params, ctx), false)
 	if err != nil {
 		return nil, err
 	}
@@ -1315,7 +1327,7 @@ func azureStartDownload(params map[string]interface{}) (result map[string]interf
 			}
 		}
 	}
-	jobID := fmt.Sprintf("download-%d", time.Now().UnixNano())
+	jobID := transferID(params, "download")
 	label := fmt.Sprintf("Download %d object(s) from %s", len(keys), bucketName)
 	outputLines := []string{fmt.Sprintf("Queued %d object(s) for download to %s.", len(keys), destinationPath)}
 	bytesTransferred := int64(0)
@@ -1466,6 +1478,9 @@ func azureStartDownload(params map[string]interface{}) (result map[string]interf
 			return nil, err
 		}
 		if err = handle.Close(); err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		finalPath, publishErr := destination.publish(target, ce.downloadName(key), asString(params["conflictPolicy"]))

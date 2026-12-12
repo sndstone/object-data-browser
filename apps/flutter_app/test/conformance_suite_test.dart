@@ -162,7 +162,7 @@ void main() {
       sleep: (_) async {},
       multipartPartSize: 64 * 1024,
     ).run();
-    expect(run.check('bucket.create')?.status, ConformanceStatus.unsupported);
+    expect(run.check('bucket.create')?.status, ConformanceStatus.rejected);
     // Teardown still checks the uncertain name; the fake never created it, so
     // HeadBucket answers 404 and there is nothing to report.
     final calls = executor.inner.calls;
@@ -201,10 +201,29 @@ void main() {
     expect(executor.calls.any((c) => c.op == 'GetObjectAttributes'), isFalse);
   });
 
-  test('NotImplemented from the endpoint is recorded as unsupported', () async {
+  test('A missing SDK operation remains unsupported', () async {
     final executor = FakeExecutor(unsupportedOps: const {'PutBucketWebsite'});
     final run = await _suite(executor).run();
     expect(run.check('bucket.website')?.status, ConformanceStatus.unsupported);
+  });
+
+  test('ignored limits and owner headers are compatibility losses', () async {
+    final executor = _ListingWithIgnoredInputs();
+    final run = await _suite(executor, config: const ConformanceConfig(
+        baseBucketName: 'odb-test', includeObjectLock: false,
+        additionalListLimits: [19])).run();
+    for (final id in ['list.v2.max-keys.0', 'list.v2.max-keys.7',
+        'list.v2.max-keys.19', 'list.v2.fetch-owner',
+        'headers.expected-owner.listobjectsv2',
+        'headers.override.content-type']) {
+      final check = run.check(id)!;
+      expect(check.status, ConformanceStatus.rejected, reason: id);
+      expect(check.status.isLoss, isTrue);
+      expect(check.mismatches.any((item) =>
+          item.explanation?.contains('accepted the request') == true), isTrue);
+    }
+    expect(executor.calls.any((call) => call.op == 'ListObjectsV2' &&
+        call.input['MaxKeys'] == 19), isTrue);
   });
 
   test('an engine without the capability does not touch the endpoint', () async {
@@ -352,5 +371,24 @@ class _StatusOnCreate implements S3OpExecutor {
       return S3OpObservation(op: 'CreateBucket', outcome: 'service', httpStatus: status, errorCode: 'NotImplemented');
     }
     return inner.execute(request);
+  }
+}
+
+class _ListingWithIgnoredInputs extends FakeExecutor {
+  @override
+  Future<S3OpObservation> execute(S3OpRequest request) async {
+    final o = await super.execute(request);
+    if (request.op != 'ListObjectsV2') return o;
+    final prefix = request.input['Prefix'] as String? ?? '';
+    final bucket = request.input['Bucket'] as String?;
+    final keys = (objects[bucket]?.keys ?? const <String>[])
+        .where((key) => key.startsWith(prefix)).toList()..sort();
+    return S3OpObservation(op: request.op, outcome: 'service', httpStatus: 200,
+        output: {
+          'Contents': [for (final key in keys) {'Key': key}],
+          'KeyCount': keys.length,
+          'MaxKeys': 1000,
+          'IsTruncated': false,
+        });
   }
 }

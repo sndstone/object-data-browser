@@ -17,10 +17,12 @@ class StorageAdminDialog extends StatefulWidget {
       {super.key,
       required this.controller,
       this.objectKey,
+      this.objectKeys = const [],
       this.versionId,
       this.deleteMarker = false});
   final AppController controller;
   final String? objectKey, versionId;
+  final List<String> objectKeys;
   final bool deleteMarker;
   @override
   State<StorageAdminDialog> createState() => _StorageAdminDialogState();
@@ -29,6 +31,7 @@ class StorageAdminDialog extends StatefulWidget {
 class _StorageAdminDialogState extends State<StorageAdminDialog> {
   late final profile = widget.controller.selectedProfile!;
   late final bucket = widget.controller.selectedBucket!.name;
+  late final engine = widget.controller.activeEngineId;
   final amount = TextEditingController(text: '30');
   final date = TextEditingController(
       text: DateTime.now()
@@ -76,6 +79,9 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
   Future<Map<String, Object?>> call(String action,
       [Map<String, Object?> args = const {}]) {
     if (!mounted) throw const ListingCancelled();
+    if (engine != widget.controller.activeEngineId) {
+      throw StateError('The active engine changed. Reopen this dialog.');
+    }
     ActionScope.current?.check();
     return widget.controller
         .storageAction(action, profile: profile, arguments: {...ref, ...args});
@@ -101,6 +107,7 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
     } catch (e) {
       if (mounted) setState(() => error = DiagnosticSafety.text('$e'));
     } finally {
+      scope.dispose();
       if (identical(actionScope, scope)) actionScope = null;
       if (mounted) setState(() => busy = false);
     }
@@ -158,11 +165,40 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
   }
 
   Future<void> editHeaders() async {
+    final keys = widget.objectKeys;
     await showDialog<Map<String, String>>(
         context: context,
         builder: (_) => ContentHeadersDialog(
+            azure: profile.endpointType == EndpointProfileType.azureBlob,
+            objectCount: keys.isEmpty ? 1 : keys.length,
             headers: stringMap(details['headers']),
             onSave: (value) async {
+              if (keys.isNotEmpty) {
+                var saved = 0;
+                await run(() async {
+                  try {
+                    for (final key in keys) {
+                      final current = await call('objectDetails', {'key': key});
+                      final etag = current['etag']?.toString();
+                      if (etag == null || etag.isEmpty) {
+                        throw StateError('The provider omitted an object ETag.');
+                      }
+                      checkOutcome(await call('objectProperties', {
+                        'key': key,
+                        'headers': value,
+                        'expectedETag': etag,
+                      }));
+                      saved++;
+                    }
+                    notice = 'Headers saved on $saved objects.';
+                  } catch (_) {
+                    notice = 'Headers saved on $saved of ${keys.length} objects. '
+                        'Inspect the remaining objects before retrying.';
+                    rethrow;
+                  }
+                });
+                return;
+              }
               checkOutcome(await call('objectProperties', {
                 'headers': value,
                 if (details['etag'] != null) 'expectedETag': details['etag']
@@ -175,6 +211,27 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
                 });
               }
             }));
+  }
+
+  Widget objectAction(String title, String subtitle, IconData icon,
+      Future<void> Function() action) {
+    return ListTile(
+      contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+      leading: Icon(icon),
+      title: Text(title),
+      subtitle: Text(subtitle),
+      trailing: const Icon(Icons.chevron_right),
+      enabled: !busy,
+      onTap: busy
+          ? null
+          : () async {
+              try {
+                await action();
+              } catch (e) {
+                if (mounted) setState(() => error = DiagnosticSafety.text('$e'));
+              }
+            },
+    );
   }
 
   void checkOutcome(Map<String, Object?> result) {
@@ -367,11 +424,40 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
   @override
   Widget build(BuildContext context) {
     final object = widget.objectKey != null;
+    final batch = widget.objectKeys.isNotEmpty;
+    if (batch) {
+      return AlertDialog(
+        title: Text('Manage ${widget.objectKeys.length} selected objects'),
+        content: SizedBox(
+          width: 520,
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            if (busy) const LinearProgressIndicator(),
+            if (error != null) SelectableText(error!),
+            if (notice != null) SelectableText(notice!),
+            if (supports('objectProperties'))
+              objectAction('Edit content headers', 'Apply changes to the selection',
+                  Icons.http_outlined, editHeaders)
+            else if (!busy && error == null)
+              const Text('Content header edits are unavailable for this endpoint.'),
+          ]),
+        ),
+        actions: [
+          TextButton(
+            onPressed: busy ? null : () => Navigator.pop(context),
+            child: const Text('Close'),
+          ),
+        ],
+      );
+    }
     final classes = profile.endpointType == EndpointProfileType.s3Compatible
         ? profile.connection.storageClasses
         : List<String>.from(provider['storageClasses'] as List? ?? []);
+    final canManageVersions = supports('presignVersion') ||
+        supports('downloadVersion') ||
+        supports('startResumableDownload') ||
+        (widget.versionId != null && supports('copyObject'));
     return AlertDialog(
-        title: Text(object ? 'Object administration' : 'Bucket administration'),
+        title: Text(object ? 'Manage object' : 'Bucket administration'),
         content: SizedBox(
             width: 680,
             child: SingleChildScrollView(
@@ -403,22 +489,25 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
                               bucket: bucket));
                     }),
                   if (object && !widget.deleteMarker) ...[
+                    if (supports('objectProperties') || supports('objectTags'))
+                      Text('Metadata & headers',
+                          style: Theme.of(context).textTheme.titleMedium),
+                    if (supports('objectProperties')) ...[
+                      objectAction('Edit content headers',
+                          'Content type, cache policy, and delivery', Icons.http_outlined,
+                          editHeaders),
+                      objectAction('Edit metadata', 'User-defined key–value pairs',
+                          Icons.data_object, () => editMap('metadata')),
+                    ],
+                    if (supports('objectTags'))
+                      objectAction('Edit tags', 'Tags used by policies and lifecycle rules',
+                          Icons.sell_outlined, () => editMap('tags')),
+                    if (supports('objectProperties') || supports('objectTags'))
+                      const Divider(),
+                    if (canManageVersions)
+                      Text('Versions & downloads',
+                          style: Theme.of(context).textTheme.titleMedium),
                     Wrap(spacing: 8, runSpacing: 8, children: [
-                      if (supports('objectTags'))
-                        button('Edit tags', () async {
-                          try {
-                            await editMap('tags');
-                          } catch (e) {
-                            if (mounted) {
-                              setState(
-                                  () => error = DiagnosticSafety.text('$e'));
-                            }
-                          }
-                        }),
-                      if (supports('objectProperties'))
-                        button('Edit metadata', () => editMap('metadata')),
-                      if (supports('objectProperties'))
-                        button('Edit content headers', editHeaders),
                       if (supports('presignVersion'))
                         button(
                             'Share this version',
@@ -470,12 +559,15 @@ class _StorageAdminDialogState extends State<StorageAdminDialog> {
                           });
                         }),
                     ]),
-                    ExpansionTile(
-                        title: const Text('Metadata and headers'),
+                    const Divider(),
+                    if (details.isNotEmpty)
+                      ExpansionTile(
+                        title: const Text('View stored properties'),
                         children: [
                           SelectableText(const JsonEncoder.withIndent('  ')
-                              .convert(details))
-                        ]),
+                              .convert(details)),
+                        ],
+                      ),
                     if (supports('objectProperties'))
                       ExpansionTile(
                           title: const Text('Storage class and encryption'),

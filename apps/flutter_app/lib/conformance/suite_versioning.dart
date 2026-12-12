@@ -287,7 +287,7 @@ extension _Versioning on S3ConformanceSuite {
         severity: ConformanceSeverity.informational,
         body: (c) async {
       c.status(await c.call('GetObject', {'Bucket': _stdBucket, 'Key': key, 'VersionId': 'not-a-real-version'}), 400,
-          code: 'InvalidArgument', alternativeCodes: const ['NoSuchVersion'], informationalCode: true);
+          code: 'InvalidArgument', alternativeCodes: const ['NoSuchVersion']);
     });
     await _check('versioning.delete-objects.versions',
         category: 'Versioning',

@@ -1,4 +1,5 @@
 import 'bucket_encryption_dialog.dart';
+import 'bucket_cors_dialog.dart';
 import '../settings/encryption_settings.dart';
 import 'browser_content_signature.dart';
 import '../widgets/controller_content_frame.dart';
@@ -10,10 +11,11 @@ import '../widgets/empty_state.dart';
 import 'json_editor_dialog.dart';
 import 'create_bucket_dialog.dart';
 import 'rename_dialog.dart';
+import 's3_address.dart';
 import '../widgets/app_form_dialog.dart';
 import '../widgets/banner_activity/banner_activity_spec.dart';
 import '../widgets/banner_activity/bucket_activity_status.dart';
-import 'dart:convert' show utf8;
+import 'dart:convert' show jsonEncode, utf8;
 import 'tag_editor_dialog.dart';
 import '../widgets/copyable_value.dart';
 import '../utils/format.dart';
@@ -72,9 +74,15 @@ class BrowserWorkspace extends StatefulWidget {
 class _BrowserWorkspaceState extends State<BrowserWorkspace> {
   AppController get controller => widget.controller;
   final Set<String> _expandedDetailSections = {};
-  double? _pendingInspectorSize;
+  final _pendingInspectorSize = ValueNotifier<double?>(null);
   _MobileBrowserSection _mobileSection = _MobileBrowserSection.buckets;
   bool _dragging = false;
+  String? _s3Address(String key) =>
+      s3Address(controller.selectedProfile, controller.selectedBucket?.name, key,
+          bucketRegion: controller.selectedBucket?.region);
+
+  Widget _address(String label, String value) =>
+      CopyableValue(label: label, value: value, controller: controller);
   @override
   void initState() {
     super.initState();
@@ -113,6 +121,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
 
   @override
   void dispose() {
+    _pendingInspectorSize.dispose();
     controller.objectSearchFocus.removeListener(_searchRequested);
     controller.inspectorToggleRequest.removeListener(_toggleInspector);
     controller.deleteSelectionRequest.removeListener(_deleteRequested);
@@ -127,19 +136,18 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
     return AppTheme.isDesktopPlatform(Theme.of(context).platform);
   }
 
-  double _resolveInspectorSize(
+  double _clampInspectorSize(
     BuildContext context,
     BoxConstraints constraints,
     bool inspectorOnRight,
+    double rawSize,
   ) {
     final desktopCompact = _desktopCompact(context);
-    final rawSize =
-        _pendingInspectorSize ?? _settings.browserInspectorSize.toDouble();
     if (inspectorOnRight) {
       final minSize = desktopCompact ? 220.0 : 280.0;
       final maxSize = math.max(
         minSize,
-        constraints.maxWidth * (desktopCompact ? 0.32 : 0.42),
+        math.min(constraints.maxWidth * .55, constraints.maxWidth - 640),
       );
       return rawSize.clamp(
         minSize,
@@ -158,20 +166,19 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
     );
   }
 
-  void _updateInspectorSize(double nextSize) {
-    setState(() {
-      _pendingInspectorSize = nextSize;
-    });
-  }
-
   Future<void> _persistInspectorSize() async {
-    final nextSize = _pendingInspectorSize?.round();
-    if (nextSize == null || nextSize == _settings.browserInspectorSize) {
-      return;
+    final size = _pendingInspectorSize.value;
+    if (size == null) return;
+    try {
+      if (size.round() != _settings.browserInspectorSize) {
+        await controller.updateSettings(
+            _settings.copyWith(browserInspectorSize: size.round()));
+      }
+    } finally {
+      if (mounted && _pendingInspectorSize.value == size) {
+        _pendingInspectorSize.value = null;
+      }
     }
-    await controller.updateSettings(
-      _settings.copyWith(browserInspectorSize: nextSize),
-    );
   }
 
   Future<void> _pickFilesAndUpload({UploadTarget? target}) async {
@@ -471,8 +478,8 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
             _settings.browserInspectorLayout == BrowserInspectorLayout.right;
         final showDockedInspector =
             !tablet && controller.settings.browserInspectorVisible;
-        final inspectorSize =
-            _resolveInspectorSize(context, constraints, inspectorOnRight);
+        double clampSize(double size) =>
+            _clampInspectorSize(context, constraints, inspectorOnRight, size);
         final roomy = width >= Breakpoints.desktopWide;
         final outerPadding =
             tablet ? 8.0 : (desktopCompact && !roomy ? 8.0 : 10.0);
@@ -489,47 +496,56 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
           children: [
             Expanded(child: _objectPanel(context, compact: tablet)),
             TweenAnimationBuilder<double>(
-              tween: Tween(end: showDockedInspector ? inspectorSize + 10 : 0),
+              tween: Tween(end: showDockedInspector ? 1 : 0),
               duration: AppMotion.duration(context,
                   enabled: controller.settings.enableAnimations,
                   milliseconds: 220),
               curve: Curves.easeInOutCubic,
-              builder: (context, extent, child) => SizedBox(
-                width: inspectorOnRight ? extent : null,
-                height: inspectorOnRight ? null : extent,
-                child: TickerMode(
-                  enabled: extent > 0,
-                  child: Offstage(
-                    offstage: extent == 0,
-                    child: ClipRect(
-                      child: OverflowBox(
-                        alignment: Alignment.topLeft,
-                        minWidth: inspectorOnRight ? inspectorSize + 10 : null,
-                        maxWidth: inspectorOnRight ? inspectorSize + 10 : null,
-                        minHeight: inspectorOnRight ? null : inspectorSize + 10,
-                        maxHeight: inspectorOnRight ? null : inspectorSize + 10,
-                        child: IgnorePointer(
-                          ignoring: !showDockedInspector,
-                          child: ExcludeFocus(
-                            excluding: !showDockedInspector,
-                            child: ExcludeSemantics(
-                              excluding: !showDockedInspector,
-                              child: Opacity(
-                                opacity:
-                                    (extent / (inspectorSize + 10)).clamp(0, 1),
-                                child: child,
+              builder: (context, reveal, child) => ValueListenableBuilder(
+                valueListenable: _pendingInspectorSize,
+                child: child,
+                builder: (context, pending, child) {
+                  final fullExtent = clampSize(
+                          pending ?? _settings.browserInspectorSize.toDouble()) +
+                      10;
+                  final extent = fullExtent * reveal;
+                  return SizedBox(
+                    width: inspectorOnRight ? extent : null,
+                    height: inspectorOnRight ? null : extent,
+                    child: TickerMode(
+                      enabled: reveal > 0,
+                      child: Offstage(
+                        offstage: reveal == 0,
+                        child: ClipRect(
+                          child: OverflowBox(
+                            alignment: inspectorOnRight
+                                ? Alignment.centerRight
+                                : Alignment.bottomCenter,
+                            minWidth: inspectorOnRight ? fullExtent : null,
+                            maxWidth: inspectorOnRight ? fullExtent : null,
+                            minHeight: inspectorOnRight ? null : fullExtent,
+                            maxHeight: inspectorOnRight ? null : fullExtent,
+                            child: IgnorePointer(
+                              ignoring: !showDockedInspector,
+                              child: ExcludeFocus(
+                                excluding: !showDockedInspector,
+                                child: ExcludeSemantics(
+                                  excluding: !showDockedInspector,
+                                  child: Opacity(opacity: reveal, child: child),
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ),
+                  );
+                },
               ),
               child: Flex(direction: axis, children: [
-                _resizeHandle(axis),
-                Expanded(child: _inspectorPanel(context, compact: false)),
+                _resizeHandle(axis, clampSize),
+                Expanded(child: RepaintBoundary(
+                    child: _inspectorPanel(context, compact: false))),
               ]),
             ),
           ],
@@ -625,6 +641,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
     ObjectEntry object,
     Rect anchor,
   ) async {
+    final address = _s3Address(object.key);
     final targetContext = (
       controller.activeEngineId,
       controller.selectedProfile,
@@ -655,6 +672,9 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
             icon: Icons.download_outlined,
             label: 'Download',
           ),
+          if (controller.profileCapability('storage.admin'))
+            appMenuItem(
+                value: 'manage', icon: Icons.tune, label: 'Manage object'),
           if (controller.isClientEncrypted(object))
             appMenuItem(
               value: 'encrypted-copy',
@@ -692,6 +712,9 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
                   ? 'Copy gs:// URI'
                   : 'Copy s3:// URI',
         ),
+        if (address != null)
+          appMenuItem(
+              value: 'copy-address', icon: Icons.link, label: 'Copy full URL'),
         if (!object.isFolder &&
             controller.selectedProfile?.endpointType !=
                 EndpointProfileType.azureBlob)
@@ -736,6 +759,12 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
         return;
       case 'copy-key':
         await copyValue(controller, 'Key', object.key);
+        return;
+      case 'copy-address':
+        if (address != null) await copyValue(controller, 'Full URL', address);
+        return;
+      case 'manage':
+        if (context.mounted) await _manageObjects(context, object: object);
         return;
       case 'copy-uri':
         await copyValue(
@@ -813,7 +842,10 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
     );
   }
 
-  Widget _resizeHandle(Axis axis) {
+  double _resizeStartSize = 0;
+  Offset _resizeStartPosition = Offset.zero;
+
+  Widget _resizeHandle(Axis axis, double Function(double) clampSize) {
     final isHorizontal = axis == Axis.horizontal;
     final desktopCompact = _desktopCompact(context);
     return MouseRegion(
@@ -821,15 +853,20 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
           ? SystemMouseCursors.resizeLeftRight
           : SystemMouseCursors.resizeUpDown,
       child: GestureDetector(
+        key: const ValueKey('browser-inspector-resize'),
         behavior: HitTestBehavior.opaque,
+        onPanStart: (details) {
+          _resizeStartSize = clampSize(_pendingInspectorSize.value ??
+              _settings.browserInspectorSize.toDouble());
+          _resizeStartPosition = details.globalPosition;
+        },
         onPanUpdate: (details) {
-          final current = _pendingInspectorSize?.toDouble() ??
-              _settings.browserInspectorSize.toDouble();
-          _updateInspectorSize(
-            current + (isHorizontal ? -details.delta.dx : -details.delta.dy),
-          );
+          final delta = details.globalPosition - _resizeStartPosition;
+          _pendingInspectorSize.value = clampSize(
+              _resizeStartSize - (isHorizontal ? delta.dx : delta.dy));
         },
         onPanEnd: (_) => _persistInspectorSize(),
+        onPanCancel: _persistInspectorSize,
         child: SizedBox(
           width: isHorizontal ? 10.0 : double.infinity,
           height: isHorizontal ? double.infinity : 10.0,
@@ -855,24 +892,9 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
       onCreateBucket: () => _showCreateBucketDialog(context),
       onDeleteBucket: (bucketName, {force = false}) =>
           _confirmDeleteBucket(context, bucketName, force: force),
-      onEditBucketLifecycle: (bucket) => _showJsonEditorDialog(
-        context,
-        title: 'Lifecycle JSON',
-        animation: BucketActivityAnimation.clockSet,
-        initialValue: controller.adminState?.bucketName == bucket.name
-            ? controller.adminState!.lifecycleJson
-            : '{\n  "Rules": []\n}',
-        onSave: controller.saveBucketLifecycle,
-      ),
-      onEditBucketPolicy: (bucket) => _showJsonEditorDialog(
-        context,
-        title: 'Policy JSON',
-        animation: BucketActivityAnimation.shieldScan,
-        initialValue: controller.adminState?.bucketName == bucket.name
-            ? controller.adminState!.policyJson
-            : '{}',
-        onSave: controller.saveBucketPolicy,
-      ),
+      onEditBucketLifecycle: (_) => _configureBucket(context, 'lifecycle'),
+      onEditBucketPolicy: (_) => _configureBucket(context, 'policy'),
+      onEditBucketCors: (_) => _configureBucket(context, 'cors'),
       onEditBucketEncryption: (bucket) =>
           showBucketEncryptionDialog(context, controller),
       onEditBucketTags: (bucket) => _showTagEditorDialog(
@@ -994,9 +1016,36 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
         onDelete: () => _confirmDeleteObjects(context),
         onCreatePrefix: () => _showCreatePrefixDialog(context),
         onInspector: _toggleInspector,
+        onManage: () => _manageObjects(context),
         onContextMenu: (object, position) =>
             _showObjectContextMenu(context, object, position));
     return panel;
+  }
+
+  Future<void> _manageObjects(BuildContext context, {ObjectEntry? object}) async {
+    final profile = controller.selectedProfile;
+    final bucket = controller.selectedBucket?.name;
+    if (profile == null || bucket == null) return;
+    final keys = object == null ? controller.objectSelection.keys.toList() : <String>[];
+    final inspected = controller.selectedObject;
+    final key = object?.key ?? (keys.length == 1 ? keys.single : inspected?.key);
+    if (key == null && keys.isEmpty) return;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => StorageAdminDialog(
+        controller: controller,
+        objectKey: keys.length > 1 ? null : key,
+        objectKeys: keys.length > 1 ? keys : const [],
+      ),
+    );
+    if (mounted &&
+        profile == controller.selectedProfile &&
+        bucket == controller.selectedBucket?.name &&
+        inspected != null &&
+        inspected.key == controller.selectedObject?.key &&
+        (inspected.key == key || keys.contains(inspected.key))) {
+      await controller.setSelectedObject(inspected, openFolderOnSelect: false);
+    }
   }
 
   Widget _inspectorPanel(BuildContext context, {required bool compact}) {
@@ -1143,6 +1192,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
             const SizedBox(height: 4),
             UnderlineTabs<BrowserInspectorTab>(
               selected: tab,
+              fitOverflow: true,
               onChanged: controller.setInspectorTab,
               overflowTooltip: 'More inspector views',
               tabs: [
@@ -1232,44 +1282,26 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
                   true &&
               controller.profileCapability('bucket.policy'))
             FilledButton.tonal(
-              onPressed: () => showDialog<void>(
-                  context: context,
-                  builder: (_) => StoragePresetDialog(
-                      controller: controller, lifecycle: false)),
-              child: const Text('Access presets'),
+              onPressed: () => _configureBucket(context, 'policy'),
+              child: const Text('Bucket policy'),
             ),
           if (controller.selectedProfile?.endpointType.isGoogleCloudStorage !=
                   true &&
               controller.profileCapability('bucket.lifecycle'))
             FilledButton.tonal(
-                onPressed: () => showDialog<void>(
-                    context: context,
-                    builder: (_) => StoragePresetDialog(
-                        controller: controller, lifecycle: true)),
-                child: const Text('Lifecycle presets')),
+                onPressed: () => _configureBucket(context, 'lifecycle'),
+                child: const Text('Lifecycle rules')),
+          if (controller.profileCapability('bucket.cors') &&
+              controller.selectedProfile?.endpointType != EndpointProfileType.azureBlob)
+            FilledButton.tonal(
+                onPressed: () => _configureBucket(context, 'cors'),
+                child: const Text('CORS rules')),
           if (controller.profileCapability('storage.admin'))
             OutlinedButton(
                 onPressed: () => showDialog<void>(
                     context: context,
                     builder: (_) => StorageAdminDialog(controller: controller)),
                 child: const Text('Advanced administration')),
-          if (controller.profileCapability('bucket.lifecycle'))
-            OutlinedButton(
-                onPressed: () => _showJsonEditorDialog(context,
-                    title: 'Lifecycle JSON',
-                    animation: BucketActivityAnimation.clockSet,
-                    initialValue: admin.lifecycleJson,
-                    onSave: controller.saveBucketLifecycle),
-                child: const Text('Edit lifecycle')),
-          if (controller.profileCapability('bucket.policy'))
-            OutlinedButton(
-              onPressed: () => _showJsonEditorDialog(context,
-                  title: 'Policy JSON',
-                  animation: BucketActivityAnimation.shieldScan,
-                  initialValue: admin.policyJson,
-                  onSave: controller.saveBucketPolicy),
-              child: const Text('Edit policy'),
-            ),
           if (controller.profileCapability('bucket.encryption') ||
               controller.capabilities.any((c) =>
                   c.key == 'object.clientEncryption' &&
@@ -1368,6 +1400,8 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
               ? 'Root'
               : controller.visiblePrefix(controller.currentPrefix),
         ),
+        if (_s3Address(controller.currentPrefix) case final address?)
+          _address('Full prefix URL', address),
         _inlineStat('Visible objects', '${controller.visibleObjects.length}'),
         if (admin != null) ...[
           _inlineStat('Versioning state', admin.versioningStatus),
@@ -1525,6 +1559,8 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
       key: const ValueKey('object-details'),
       children: [
         _inlineStat('Key', controller.visibleObjectKey(object)),
+        if (_s3Address(object.key) case final address?)
+          _address('Full object URL', address),
         _inlineStat('Size', formatBytes(object.size)),
         if (controller.isClientEncrypted(object)) ...[
           _inlineStat('Contents', 'Client-side encrypted (age)'),
@@ -1588,10 +1624,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
           Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
-                  onPressed: () => showDialog<void>(
-                      context: context,
-                      builder: (_) => StorageAdminDialog(
-                          controller: controller, objectKey: object.key)),
+                  onPressed: () => _manageObjects(context, object: object),
                   icon: const Icon(Icons.tune, size: 16),
                   label: const Text('Manage object'))),
       ],
@@ -2107,6 +2140,13 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
       context,
       key: const ValueKey('presign'),
       children: [
+        if (controller.selectedObject case final object?)
+          if (_s3Address(object.key) case final address?) ...[
+            _address('Full object URL', address),
+            const Text(
+                'The unsigned URL requires public read access or separate authorization. Browser requests also depend on the bucket’s CORS rules.'),
+            const SizedBox(height: 12),
+          ],
         if (controller.selectedObject != null &&
             controller.isClientEncrypted(controller.selectedObject!))
           const Padding(
@@ -2686,6 +2726,129 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
             ));
   }
 
+  Future<void> _configureBucket(BuildContext context, String kind) async {
+    final controller = this.controller;
+    final target = (
+      controller.selectedProfile?.id,
+      controller.selectedBucket?.name,
+      controller.activeEngineId,
+    );
+    if (target.$2 == null) return;
+    bool currentTarget() => target ==
+        (controller.selectedProfile?.id, controller.selectedBucket?.name,
+         controller.activeEngineId);
+    final (label, operation, animation) = switch (kind) {
+      'cors' => ('Bucket CORS', 'GetBucketCors', BucketActivityAnimation.shieldScan),
+      'lifecycle' => ('Lifecycle rules', 'GetBucketLifecycleConfiguration',
+          BucketActivityAnimation.clockSet),
+      _ => ('Bucket policy', 'GetBucketPolicy', BucketActivityAnimation.shieldScan),
+    };
+    bool readable(BucketAdminState? admin) {
+      final section = admin?.sections[operation];
+      return admin?.bucketName == target.$2 &&
+          (section == null ||
+              (section is Map &&
+                  const {'supported', 'missing', 'available', 'absent'}
+                      .contains(section['state'])));
+    }
+
+    String document(BucketAdminState admin) => switch (kind) {
+      'cors' => admin.corsJson,
+      'lifecycle' => admin.lifecycleJson,
+      _ => admin.policyJson,
+    };
+    final useJson = await showDialog<bool>(
+      context: context,
+      builder: (context) => SimpleDialog(
+        title: Text(label),
+        children: [
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, false),
+            child: ListTile(
+              leading: const Icon(Icons.tune),
+              title: Text(kind == 'cors' ? 'Configure rules' : 'Use a template'),
+              subtitle: Text(kind == 'cors'
+                  ? 'Add, edit, or reorder rules'
+                  : 'Choose options and preview the policy'),
+            ),
+          ),
+          SimpleDialogOption(
+            onPressed: () => Navigator.pop(context, true),
+            child: const ListTile(
+              leading: Icon(Icons.code),
+              title: Text('Custom JSON'),
+              subtitle: Text('Paste or edit the full configuration'),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!context.mounted || useJson == null || !currentTarget()) return;
+    if (!useJson && kind != 'cors') {
+      await showDialog<void>(
+        context: context,
+        builder: (_) => StoragePresetDialog(
+            controller: controller, lifecycle: kind == 'lifecycle'),
+      );
+      return;
+    }
+
+    var admin = controller.adminState;
+    if (!readable(admin)) {
+      await controller.refreshBucketAdminState();
+      if (!context.mounted || !currentTarget()) return;
+      admin = controller.adminState;
+    }
+    if (!readable(admin)) {
+      controller.showBannerMessage('Could not read the current $label configuration.',
+          severity: BannerSeverity.warning);
+      return;
+    }
+    final initial = document(admin!);
+    Future<void> save(String value) async {
+      final before = controller.bucketAdminReads;
+      if (!currentTarget()) throw StateError('The selected bucket changed.');
+      await controller.runFormAction(controller.refreshBucketAdminState);
+      final refreshed = controller.adminState;
+      if (!currentTarget() || before == controller.bucketAdminReads ||
+          !readable(refreshed)) {
+        throw StateError('Could not confirm the current bucket configuration.');
+      }
+      if (document(refreshed!) != initial) {
+        throw StateError('The configuration changed. Reopen this editor.');
+      }
+      if (kind == 'cors') {
+        final rules = corsRules(value);
+        if (rules.isEmpty) {
+          await controller.deleteBucketCors();
+        } else {
+          await controller.saveBucketCors(jsonEncode(rules));
+        }
+      } else if (kind == 'lifecycle') {
+        await controller.saveBucketLifecycle(value);
+      } else {
+        await controller.saveBucketPolicy(value);
+      }
+    }
+
+    if (useJson) {
+      await _showJsonEditorDialog(context,
+          title: '$label JSON', initialValue: initial,
+          onSave: save, animation: animation);
+    } else {
+      try {
+        final rules = corsRules(initial);
+        await showDialog<void>(
+          context: context,
+          builder: (_) => BucketCorsDialog(
+              rules: rules, onSave: (value) => controller.runFormAction(() => save(value))),
+        );
+      } on FormatException catch (error) {
+        controller.showBannerMessage(error.message, severity: BannerSeverity.error);
+      }
+    }
+  }
+
   Future<void> _showTagEditorDialog(BuildContext context,
       {required Map<String, String> initialTags}) async {
     final profile = controller.selectedProfile?.id,
@@ -2772,6 +2935,7 @@ class BrowserBucketPanel extends StatefulWidget {
     required this.onDeleteBucket,
     required this.onEditBucketLifecycle,
     required this.onEditBucketPolicy,
+    this.onEditBucketCors,
     required this.onEditBucketEncryption,
     required this.onEditBucketTags,
     required this.onToggleBucketVersioning,
@@ -2787,6 +2951,7 @@ class BrowserBucketPanel extends StatefulWidget {
   final Future<void> Function(String bucketName, {bool force}) onDeleteBucket;
   final Future<void> Function(BucketSummary bucket) onEditBucketLifecycle;
   final Future<void> Function(BucketSummary bucket) onEditBucketPolicy;
+  final Future<void> Function(BucketSummary bucket)? onEditBucketCors;
   final Future<void> Function(BucketSummary bucket) onEditBucketEncryption;
   final Future<void> Function(BucketSummary bucket) onEditBucketTags;
   final Future<void> Function(BucketSummary bucket, bool enabled)
@@ -2858,6 +3023,13 @@ class _BrowserBucketPanelState extends State<BrowserBucketPanel> {
               value: 'policy',
               icon: Icons.policy_outlined,
               label: 'Bucket policy',
+            ),
+          if (widget.onEditBucketCors != null &&
+              widget.controller.profileCapability('bucket.cors'))
+            appMenuItem(
+              value: 'cors',
+              icon: Icons.language_outlined,
+              label: 'CORS rules',
             ),
           if (widget.controller.profileCapability('bucket.encryption') ||
               widget.controller.capabilities.any((c) =>
@@ -2931,6 +3103,9 @@ class _BrowserBucketPanelState extends State<BrowserBucketPanel> {
         return;
       case 'lifecycle':
         await widget.onEditBucketLifecycle(bucket);
+        return;
+      case 'cors':
+        await widget.onEditBucketCors?.call(bucket);
         return;
       case 'policy':
         await widget.onEditBucketPolicy(bucket);

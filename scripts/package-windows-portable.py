@@ -28,7 +28,7 @@ EXPECTED_ENGINES = ("python", "go", "rust", "rust-raw", "java")
 
 MANIFEST_XML = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.4.0.0" processorArchitecture="*" name="ObjectDataBrowser.Portable" type="win32"/>
+  <assemblyIdentity version="2.4.1.0" processorArchitecture="*" name="ObjectDataBrowser.Portable" type="win32"/>
   <description>Object Data Browser Portable</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
@@ -248,7 +248,7 @@ def read_pubspec_version(root_dir: Path) -> str:
     pubspec = (root_dir / "apps/flutter_app/pubspec.yaml").read_text(encoding="utf-8")
     match = re.search(r"(?m)^version:\s*(\S+)", pubspec)
     if not match:
-        return "2.4.0"
+        return "2.4.1"
     raw = match.group(1)
     if "+" in raw:
         ver, build = raw.split("+", 1)

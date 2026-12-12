@@ -19,6 +19,8 @@ mod request_transport;
 mod source_snapshot;
 #[path = "../../rust/src/transfer_workers.rs"]
 mod transfer_workers;
+#[path = "../../rust/src/transfer_cancel.rs"]
+mod transfer_cancel;
 
 use chrono::{SecondsFormat, Utc};
 use http::{HeaderMap, HeaderValue};
@@ -100,6 +102,7 @@ const METHODS: &[&str] = &[
     "deleteObjectVersions",
     "startUpload",
     "startDownload",
+    "cancelTransfer",
     "generatePresignedUrl",
     "runPutTestData",
     "runDeleteAll",
@@ -219,8 +222,16 @@ async fn dispatch(method: &str, params: Value) -> SidecarResult {
         })),
         "getCapabilities" => Ok(capabilities()),
         "generatePresignedUrl" => presign(&params),
-        "startUpload" => transfer::start_upload(params).await,
-        "startDownload" => transfer::start_download(params).await,
+        "startUpload" | "startDownload" => {
+            let upload = method == "startUpload";
+            let (direction, field) = if upload { ("upload", "filePaths") } else { ("download", "keys") };
+            let count = params[field].as_array().map_or(0, Vec::len);
+            transfer_cancel::run(direction, count, transfer::emit_transfer_event, async move {
+                if upload { transfer::start_upload(params).await }
+                else { transfer::start_download(params).await }
+            }).await
+        }
+        "cancelTransfer" => transfer_cancel::request(&params),
         "runPutTestData" => tools::put_test_data(params).await,
         "runDeleteAll" => tools::delete_all(params).await,
         "cancelToolExecution" => tools::cancel(&params),
@@ -230,7 +241,7 @@ async fn dispatch(method: &str, params: Value) -> SidecarResult {
         "resumeBenchmark" => benchmark::resume_benchmark(params).await,
         "stopBenchmark" => benchmark::stop_benchmark(params).await,
         "exportBenchmarkResults" => benchmark::export_benchmark_results(params).await,
-        "pauseTransfer" | "resumeTransfer" | "cancelTransfer" => Err(SidecarError::new(
+        "pauseTransfer" | "resumeTransfer" => Err(SidecarError::new(
             "unsupported_feature",
             "Interactive transfer controls are unavailable.",
         )),

@@ -69,7 +69,9 @@ String transferBannerMessage(TransferJob job) {
     TransferStatusPhase.cancelling => 'Stopping $verb after in-flight work…',
     TransferStatusPhase.completed =>
       count > 1 ? '$title complete · $items' : '$title complete',
-    TransferStatusPhase.failed => '$title failed',
+    TransferStatusPhase.failed => job.status == 'unknown'
+        ? '$title outcome could not be confirmed'
+        : '$title failed',
     TransferStatusPhase.cancelled => '$title cancelled',
   };
 }

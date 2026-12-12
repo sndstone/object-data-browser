@@ -230,7 +230,8 @@ class _StoragePresetDialogState extends State<StoragePresetDialog> {
             : 'GetBucketPolicy');
     final ownership = jsonEncode(access['ownershipControls']);
     final destructive = public ||
-        (enabled && (preset == 'history' || expiration.text.isNotEmpty));
+        (enabled && ({'history', 'deleteMarkers'}.contains(preset) ||
+            expiration.text.isNotEmpty));
     final block = access['publicAccessBlock'];
     final blocked = (aclPreset && ownership.contains('BucketOwnerEnforced')) ||
         (public &&
@@ -242,7 +243,7 @@ class _StoragePresetDialogState extends State<StoragePresetDialog> {
                     block['RestrictPublicBuckets'] == true)));
     return AlertDialog(
       title: Text(
-          widget.lifecycle ? 'Lifecycle presets' : 'Access policy presets'),
+              widget.lifecycle ? 'Lifecycle templates' : 'Access policy templates'),
       content: SizedBox(
           width: 640,
           child: SingleChildScrollView(
@@ -283,6 +284,15 @@ class _StoragePresetDialogState extends State<StoragePresetDialog> {
                                     preset == 'intelligent' ? '0' : '30';
                                 archiveAge.text =
                                     preset == 'deepArchive' ? '180' : '90';
+                                if (preset == 'expire' && expiration.text.isEmpty) {
+                                  expiration.text = '30';
+                                }
+                                if ({'multipart', 'deleteMarkers'}.contains(preset)) {
+                                  expiration.clear();
+                                  filterTags.clear();
+                                  minimumBytes.clear();
+                                  maximumBytes.clear();
+                                }
                               })),
                   const SizedBox(height: 12),
                   if (!widget.lifecycle &&
@@ -342,9 +352,13 @@ class _StoragePresetDialogState extends State<StoragePresetDialog> {
                           'Expire noncurrent versions after days', historyAge),
                       _number('Retain newest noncurrent versions', retained)
                     ],
-                    if (preset != 'multipart')
+                    if (preset == 'expire')
+                      _number('Expire current objects after days', expiration),
+                    if (!{'multipart', 'deleteMarkers'}.contains(preset))
                       ExpansionTile(
-                          title: const Text('Filter and optional expiration'),
+                          title: Text(preset == 'expire'
+                              ? 'Filter by tags or object size'
+                              : 'Filter and optional expiration'),
                           children: [
                             TextField(
                                 controller: filterTags,
@@ -357,7 +371,7 @@ class _StoragePresetDialogState extends State<StoragePresetDialog> {
                                 minimumBytes),
                             _number('Object size less than bytes (optional)',
                                 maximumBytes),
-                            _number(
+                            if (preset != 'expire') _number(
                                 'Expire current objects after days (optional)',
                                 expiration),
                           ]),

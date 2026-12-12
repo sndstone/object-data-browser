@@ -597,8 +597,9 @@ final class EncryptionRegressionTest {
                     check(Arrays.equals(Files.readAllBytes(target), plaintext), "Supplied-name replacement");
                     continue;
                 }
-                check(result.path("outputLines").toString().contains("to " + target + "."), "Saved line reports published path");
-                check(result.path("outputLines").toString().contains("Finished downloading " + names[1] + "."), "Finished line reports published name");
+                var output = result.path("outputLines").valueStream().map(JsonNode::asText).toList();
+                check(output.contains("Saved folder/" + names[0] + " to " + target + "."), "Saved line reports published path");
+                check(output.contains("Finished downloading " + names[1] + "."), "Finished line reports published name");
             }
         }
     }
@@ -619,7 +620,8 @@ final class EncryptionRegressionTest {
             JsonNode result = success("startDownload", p);
             check(Files.readString(destination.resolve("report.pdf")).equals("existing"), "Stripped-name collision preserves existing file");
             check(Arrays.equals(Files.readAllBytes(destination.resolve("report (1).pdf")), plaintext), "Unique name uses plaintext extension");
-            check(result.path("outputLines").toString().contains("Finished downloading report (1).pdf."), "Finished line reports collision name");
+            check(result.path("outputLines").valueStream().map(JsonNode::asText)
+                .anyMatch("Finished downloading report (1).pdf."::equals), "Finished line reports collision name");
             p.put("conflictPolicy", "replace"); success("startDownload", p);
             check(Arrays.equals(Files.readAllBytes(destination.resolve("report.pdf")), plaintext), "Replace targets stripped name");
             check(!Files.exists(destination.resolve("report.pdf.age")), "Ciphertext name never published");

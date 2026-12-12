@@ -39,11 +39,11 @@ type gcsTransferProgress struct {
 }
 
 func newGCSTransferProgress(params map[string]interface{}, direction, bucket string, items int, total, chunk int64) *gcsTransferProgress {
-	return &gcsTransferProgress{id: fmt.Sprintf("%s-%d", direction, time.Now().UnixNano()), label: fmt.Sprintf("%s %d item(s): %s", direction, items, bucket), direction: direction, total: total, chunk: chunk, items: items, gate: newTransferProgressGate(params), params: params}
+	return &gcsTransferProgress{id: transferID(params, direction), label: fmt.Sprintf("%s %d item(s): %s", direction, items, bucket), direction: direction, total: total, chunk: chunk, items: items, gate: newTransferProgressGate(params), params: params}
 }
 
 func (p *gcsTransferProgress) job(status string) map[string]interface{} {
-	return buildTransferJob(p.id, p.label, p.direction, progressFraction(p.completed, p.total), status, p.completed, p.total, "Cloud Storage", p.current, p.items, p.done, p.chunk, p.parts, nil, false, false, false, []string{})
+	return buildTransferJob(p.id, p.label, p.direction, progressFraction(p.completed, p.total), status, p.completed, p.total, "Cloud Storage", p.current, p.items, p.done, p.chunk, p.parts, nil, false, false, true, []string{})
 }
 
 func (p *gcsTransferProgress) emit(status string, force bool) {
@@ -52,7 +52,7 @@ func (p *gcsTransferProgress) emit(status string, force bool) {
 	}
 	job := p.job(status)
 	job = redactEncryptionValues(redactEncryptionFields(job), clientEncryptionSecrets(p.params)).(map[string]interface{})
-	emitTransferEvent(job)
+	reportTransfer(p.params, job)
 }
 
 func (c *gcsClient) startUpload(ctx context.Context, p profile, bucket string, params map[string]interface{}) (map[string]interface{}, error) {
@@ -125,7 +125,9 @@ func (c *gcsClient) startUpload(ctx context.Context, p profile, bucket string, p
 			progress.current = filepath.Base(path)
 			size := sizes[path]
 			if size < threshold {
-				resp, err := c.do(ctx, http.MethodPost, c.urlFor("upload", "storage", "v1", "b", bucket, "o"), url.Values{"uploadType": {"media"}, "name": {key}}, map[string]string{"Content-Type": "application/octet-stream"}, size, func() io.Reader { return io.NewSectionReader(source, 0, size) }, false)
+				resp, err := commitTransfer(ctx, func(commitCtx context.Context) (*http.Response, error) {
+					return c.do(commitCtx, http.MethodPost, c.urlFor("upload", "storage", "v1", "b", bucket, "o"), url.Values{"uploadType": {"media"}, "name": {key}}, map[string]string{"Content-Type": "application/octet-stream"}, size, func() io.Reader { return io.NewSectionReader(source, 0, size) }, false)
+				})
 				if err != nil {
 					return err
 				}
@@ -148,7 +150,7 @@ func (c *gcsClient) startUpload(ctx context.Context, p profile, bucket string, p
 			return nil, err
 		}
 		progress.done++
-		progress.emit("running", false)
+		progress.emit("running", true)
 	}
 	job := progress.job("completed")
 	job["progress"] = 1.0
@@ -174,7 +176,7 @@ func gcsResumeOffset(resp *http.Response, total int64) (int64, error) {
 }
 
 func (c *gcsClient) uploadResumable(ctx context.Context, bucket, key string, source io.ReaderAt, size, chunk int64, verify func() error, progress func(int64)) (err error) {
-	resp, err := c.do(ctx, http.MethodPost, c.urlFor("upload", "storage", "v1", "b", bucket, "o"), url.Values{"uploadType": {"resumable"}, "name": {key}}, map[string]string{"Content-Type": "application/json", "X-Upload-Content-Length": strconv.FormatInt(size, 10), "X-Upload-Content-Type": "application/octet-stream"}, 2, func() io.Reader { return strings.NewReader("{}") }, false)
+	resp, err := c.do(context.WithoutCancel(ctx), http.MethodPost, c.urlFor("upload", "storage", "v1", "b", bucket, "o"), url.Values{"uploadType": {"resumable"}, "name": {key}}, map[string]string{"Content-Type": "application/json", "X-Upload-Content-Length": strconv.FormatInt(size, 10), "X-Upload-Content-Type": "application/octet-stream"}, 2, func() io.Reader { return strings.NewReader("{}") }, false)
 	if err != nil {
 		return err
 	}
@@ -204,13 +206,25 @@ func (c *gcsClient) uploadResumable(ctx context.Context, bucket, key string, sou
 	var offset int64
 	failures := 0
 	for offset < size {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		if err = verify(); err != nil {
 			return err
 		}
 		start := offset
 		length := min(chunk, size-start)
 		headers := map[string]string{"Content-Type": "application/octet-stream", "Content-Range": fmt.Sprintf("bytes %d-%d/%d", start, start+length-1, size)}
-		response, chunkErr := c.do(ctx, http.MethodPut, session, nil, headers, length, func() io.Reader { return io.NewSectionReader(source, start, length) }, false)
+		putChunk := func(requestCtx context.Context) (*http.Response, error) {
+			return c.do(requestCtx, http.MethodPut, session, nil, headers, length, func() io.Reader { return io.NewSectionReader(source, start, length) }, false)
+		}
+		var response *http.Response
+		var chunkErr error
+		if start+length == size {
+			response, chunkErr = commitTransfer(ctx, putChunk)
+		} else {
+			response, chunkErr = putChunk(ctx)
+		}
 		if chunkErr != nil {
 			mapped := mapError(chunkErr)
 			status := asInt(asMap(mapped["details"])["httpStatus"])
@@ -365,6 +379,9 @@ func (c *gcsClient) startDownload(ctx context.Context, p profile, bucket string,
 			if err = file.Close(); err != nil {
 				return err
 			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			finalPath, err := destination.publish(temporary, ce.downloadName(key), asString(params["conflictPolicy"]))
 			if err == nil && ce != nil {
 				outputLines = append(outputLines, fmt.Sprintf("Saved %s to %s.", filepath.Base(finalPath), finalPath))
@@ -375,6 +392,7 @@ func (c *gcsClient) startDownload(ctx context.Context, p profile, bucket string,
 			return nil, err
 		}
 		progress.done++
+		progress.emit("running", true)
 	}
 	job := progress.job("completed")
 	job["progress"] = 1.0

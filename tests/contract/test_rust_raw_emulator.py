@@ -537,7 +537,9 @@ def test_connection_refused_reports_before_send(raw_engine):
     with socket.socket() as bound:
         bound.bind(("127.0.0.1", 0))
         port = bound.getsockname()[1]
-    profile = fixture_profile(f"http://127.0.0.1:{port}", readTimeoutSeconds=3)
+    # Windows can take more than one second to report a refusal on loopback.
+    profile = fixture_profile(f"http://127.0.0.1:{port}",
+                              connectTimeoutSeconds=8, readTimeoutSeconds=10)
     response = rpc(raw_engine, "testProfile", profile=profile)
     error(response, "engine_unavailable")
     assert response["error"]["details"]["beforeSend"] is True

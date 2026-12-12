@@ -1,6 +1,6 @@
 [package]
 name = "s3-browser-rust-raw-engine"
-version = "2.4.0"
+version = "2.4.1"
 edition = "2021"
 
 [dependencies]
@@ -32,6 +32,9 @@ tower-service = "0.3"
 rustls-pemfile = "2"
 uuid = { version = "1", features = ["v4"] }
 webpki-roots = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 [profile.release]
 strip = "symbols"

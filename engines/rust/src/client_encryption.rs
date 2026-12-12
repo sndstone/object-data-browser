@@ -353,7 +353,7 @@ pub(super) async fn download(
     encryption: &Encryption,
 ) -> Result<(), SidecarError> {
     let plain = config.plaintext_length(size)?;
-    let nonce = fetch_range(
+    let nonce = crate::transfer_cancel::interrupt(fetch_range(
         client,
         bucket,
         key,
@@ -365,7 +365,7 @@ pub(super) async fn download(
         attempts,
         encryption,
         progress,
-    )
+    ))
     .await?;
     let cipher = Arc::new(config.cipher(&nonce.try_into().expect("validated 16-byte range")));
     let file = tokio::fs::OpenOptions::new()

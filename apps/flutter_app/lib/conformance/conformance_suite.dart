@@ -101,6 +101,11 @@ class _CheckUnsupported implements Exception {
   final String reason;
 }
 
+class _CheckRejected implements Exception {
+  const _CheckRejected(this.reason);
+  final String reason;
+}
+
 class _CheckError implements Exception {
   const _CheckError(this.reason);
   final String reason;
@@ -113,7 +118,7 @@ class _CheckAbort implements Exception {
 }
 
 /// Approximate number of checks, for progress only.
-const int conformanceEstimatedChecks = 170;
+const int conformanceEstimatedChecks = 192;
 
 class S3ConformanceSuite {
   S3ConformanceSuite({
@@ -373,15 +378,18 @@ class S3ConformanceSuite {
     var cancelled = false;
     try {
       await body(context);
-      status = context._statusFor(severity);
+      status = context._status;
     } on _CheckAbort {
-      status = context._statusFor(severity);
+      status = context._status;
     } on _CheckSkipped catch (skip) {
       status = ConformanceStatus.skipped;
       note = skip.reason;
     } on _CheckUnsupported catch (unsupported) {
       status = ConformanceStatus.unsupported;
       note = unsupported.reason;
+    } on _CheckRejected catch (rejected) {
+      status = ConformanceStatus.rejected;
+      note = rejected.reason;
     } on _CheckError catch (error) {
       status = ConformanceStatus.error;
       note = error.reason;
@@ -463,6 +471,7 @@ class _CheckContext {
   final List<ConformanceExpectation> _expectations = <ConformanceExpectation>[];
   String? _note;
   int _droppedCalls = 0;
+  bool _ignoredInput = false;
 
   String get std => suite._stdBucket;
 
@@ -482,7 +491,6 @@ class _CheckContext {
     S3OpBody? body,
     String? customerKey,
     String? sourceCustomerKey,
-    bool notImplementedIsUnsupported = true,
   }) async {
     suite._throwIfCancelled();
     if (!suite._supportsOp(op)) {
@@ -517,11 +525,11 @@ class _CheckContext {
     if (observation.outcome == 'transport') {
       throw _CheckError('$op transport failure: ${conformanceClip(observation.errorMessage ?? observation.errorCode, 160)}');
     }
-    if (notImplementedIsUnsupported &&
-        observation.isService &&
+    if (observation.isService &&
         (observation.httpStatus == 501 ||
             observation.errorCode == 'NotImplemented')) {
-      unsupported('Endpoint returned ${observation.httpStatus} ${observation.errorCode ?? ''} for $op.'.trim());
+      throw _CheckRejected(
+          'Endpoint rejected $op as unsupported (${describe(observation)}).');
     }
     return observation;
   }
@@ -537,7 +545,7 @@ class _CheckContext {
       return '${o.outcome}${o.errorCode == null ? '' : ' ${o.errorCode}'}'
           '${o.errorMessage == null ? '' : ': ${conformanceClip(o.errorMessage, 120)}'}';
     }
-    return o.errorCode == null || o.httpStatus < 300
+    return o.errorCode == null
         ? '${o.httpStatus}'
         : '${o.httpStatus} ${o.errorCode}';
   }
@@ -547,7 +555,6 @@ class _CheckContext {
       {String? code,
       List<String> alternativeCodes = const [],
       bool informational = false,
-      bool informationalCode = false,
       String? explanation}) {
     // A 2xx that carries an S3 error (CompleteMultipartUpload, copy) is not a success.
     final statusOk = o.isService && o.httpStatus == expected &&
@@ -557,11 +564,9 @@ class _CheckContext {
         o.op != 'HeadBucket' &&
         o.httpStatus != 304;
     final wantCode = code != null && hasBody;
-    final codeOk = !wantCode ||
-        o.errorCode == code ||
-        alternativeCodes.contains(o.errorCode);
+    final codeOk = !wantCode || o.errorCode == code;
     final expectedText = wantCode ? '$expected $code' : '$expected';
-    if (wantCode && statusOk && !codeOk && informationalCode) {
+    if (wantCode && statusOk && !codeOk && alternativeCodes.contains(o.errorCode)) {
       _add(ConformanceExpectation(
           field: '${o.op} status', expected: '$expected', actual: '${o.httpStatus}', ok: true));
       _add(ConformanceExpectation(
@@ -630,6 +635,20 @@ class _CheckContext {
       explanation: ok ? null : explanation,
     ));
     return ok;
+  }
+
+  /// Detect the unchanged result of a control request. A successful response
+  /// that ignores an input is a compatibility loss even when the SDK parsed it.
+  bool effect(S3OpObservation observation, String field, Object? expected,
+      Object? actual, {required Object? withoutInput}) {
+    final ignored = observation.isSuccess &&
+        !_same(expected, actual) &&
+        _same(withoutInput, actual);
+    if (ignored) _ignoredInput = true;
+    return equals(field, expected, actual,
+        explanation: ignored
+            ? 'The endpoint accepted the request and returned the result seen without this input.'
+            : null);
   }
 
   bool isTrue(String field, bool condition,
@@ -714,14 +733,12 @@ class _CheckContext {
     return a == b;
   }
 
-  ConformanceStatus _statusFor(ConformanceSeverity severity) {
+  ConformanceStatus get _status {
+    if (_ignoredInput) return ConformanceStatus.rejected;
     final failed = _expectations.where((item) => !item.ok);
     if (failed.isEmpty) return ConformanceStatus.pass;
     final hard = failed.any((item) => !item.informational);
-    if (hard && severity == ConformanceSeverity.required) {
-      return ConformanceStatus.fail;
-    }
-    return ConformanceStatus.warn;
+    return hard ? ConformanceStatus.fail : ConformanceStatus.warn;
   }
 }
 

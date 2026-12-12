@@ -1,4 +1,4 @@
-use crate::SidecarError;
+use crate::{transfer_cancel, SidecarError};
 use std::future::Future;
 use tokio::task::JoinSet;
 
@@ -19,6 +19,8 @@ where
     let limit = concurrency.max(1);
     let mut tasks = JoinSet::new();
     let mut next = 0;
+    let stop = transfer_cancel::current();
+    transfer_cancel::check()?;
     loop {
         while next < count && tasks.len() < limit {
             let secrets = crate::secret_hygiene::SECRETS.try_with(Clone::clone).unwrap_or_default();
@@ -26,10 +28,23 @@ where
             #[cfg(test)]
             let future = crate::secret_hygiene::CAPTURE.scope(
                 crate::secret_hygiene::CAPTURE.try_with(Clone::clone).unwrap_or_default(), future);
-            tasks.spawn(future);
+            if let Some(stop) = &stop {
+                tasks.spawn(transfer_cancel::TRANSFER.scope(stop.clone(), future));
+            } else {
+                tasks.spawn(future);
+            }
             next += 1;
         }
-        match tasks.join_next().await {
+        let next_result = tokio::select! {
+            biased;
+            _ = transfer_cancel::signal(stop.as_deref()) => {
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
+                return Err(transfer_cancel::cancelled_error());
+            }
+            result = tasks.join_next() => result,
+        };
+        match next_result {
             None => return Ok(()),
             Some(Ok(Ok(value))) => collect(value),
             Some(result) => {

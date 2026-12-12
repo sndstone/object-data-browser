@@ -8,8 +8,12 @@ import java.nio.file.attribute.FileTime;
 
 /** Detect accidental source changes, and share one stable open handle across part retries. */
 final class UploadSource implements AutoCloseable {
+    private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
+
     record Snapshot(long size, FileTime modified, Object identity) {
         static Snapshot capture(Path path) throws IOException {
+            // JDK 21's Windows BasicFileAttributes always has a null fileKey.
+            if (WINDOWS) return WindowsUploadSource.snapshot(path);
             var attrs = Files.readAttributes(path, BasicFileAttributes.class);
             if (!attrs.isRegularFile()) throw new IOException("Upload source is not a regular file.");
             return new Snapshot(attrs.size(), attrs.lastModifiedTime(), attrs.fileKey());

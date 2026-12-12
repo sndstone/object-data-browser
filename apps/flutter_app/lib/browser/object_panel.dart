@@ -29,10 +29,12 @@ class ObjectPanel extends StatefulWidget {
       required this.onDelete,
       required this.onCreatePrefix,
       required this.onInspector,
+      this.onManage,
       required this.onContextMenu});
   final AppController controller;
   final ValueChanged<BuildContext> onUpload;
   final VoidCallback onDelete, onCreatePrefix, onInspector;
+  final VoidCallback? onManage;
   final Future<void> Function(ObjectEntry, Rect) onContextMenu;
 
   @override
@@ -211,12 +213,6 @@ class _ObjectPanelState extends State<ObjectPanel> {
                                       Icons.create_new_folder_outlined,
                                       hasBucket ? onCreatePrefix : null),
                                   _tool(
-                                      'Select all loaded objects',
-                                      Icons.select_all,
-                                      hasBucket
-                                          ? c.selectAllLoadedObjects
-                                          : null),
-                                  _tool(
                                       'Show loaded rows',
                                       Icons.view_agenda_outlined,
                                       () => c
@@ -325,6 +321,8 @@ class _ObjectPanelState extends State<ObjectPanel> {
                                             }
                                           },
                                           onToggle: (o, range) => c.toggleObjectSelection(o, range: range),
+                                          onSelectAll: c.selectAllLoadedObjects,
+                                          onClearSelection: c.clearObjectSelection,
                                           contentTypeFor: c.objectContentType,
                                           onSelect: c.setSelectedObject,
                                           onShowContextMenu: widget.onContextMenu)),
@@ -425,14 +423,11 @@ class _ObjectPanelState extends State<ObjectPanel> {
                 label: Text(label),
               )));
 
-  /// One toolbar row: location, filter and actions. When objects are
-  /// selected the action cluster swaps in place for selection actions, so
-  /// the list below never moves.
+  /// Keep navigation and actions above search at every window width.
   Widget _toolbar(BuildContext context,
       {required bool hasBucket, required bool busy}) {
     final c = controller;
     return LayoutBuilder(builder: (context, constraints) {
-      final wide = constraints.maxWidth >= 900;
       Widget actionsFor(double available) => SizedBox(
           height: 48,
           child: AnimatedSwitcher(
@@ -459,109 +454,68 @@ class _ObjectPanelState extends State<ObjectPanel> {
                       : KeyedSubtree(
                           key: const ValueKey('browse-actions'),
                           child: _browseActions(context,
-                              hasBucket: hasBucket, busy: busy))));
+                              hasBucket: hasBucket, busy: busy,
+                              labeled: available >= MediaQuery.textScalerOf(context).scale(270)))));
       final inspector = IconButton(
           tooltip: 'Inspector',
           onPressed: onInspector,
           icon: const Icon(Icons.view_sidebar_outlined));
-      if (wide) {
-        // The search keeps a fixed width so swapping the action cluster
-        // never resizes it; the action area scrolls if it runs out of room.
-        final searchWidth =
-            (constraints.maxWidth * .34).clamp(220.0, 460.0).toDouble();
-        return Padding(
-            padding: const EdgeInsets.only(bottom: 8),
-            child: Row(children: [
-              ConstrainedBox(
-                  constraints:
-                      BoxConstraints(maxWidth: constraints.maxWidth * .25),
-                  child: _breadcrumbBar(context, hasBucket: hasBucket)),
-              const SizedBox(width: 8),
-              SizedBox(
-                  width: searchWidth,
-                  child: _searchField(context, hasBucket: hasBucket)),
-              const SizedBox(width: 8),
-              Expanded(
-                  child: LayoutBuilder(
-                      builder: (context, area) => Align(
-                          alignment: Alignment.centerRight,
-                          child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              reverse: true,
-                              child: actionsFor(area.maxWidth))))),
-              inspector,
-            ]));
-      }
-      // Narrower panels: location and actions share the first row, the
-      // filter spans the second. Both rows keep a fixed height.
-      if (constraints.maxWidth < 560) {
-        // Phones: location, filter, then a full-width action row.
-        return Padding(
-            padding: const EdgeInsets.only(bottom: 6),
-            child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Row(children: [
-                    Expanded(
-                        child: _breadcrumbBar(context, hasBucket: hasBucket)),
-                    inspector,
-                  ]),
-                  _searchField(context, hasBucket: hasBucket),
-                  const SizedBox(height: 6),
-                  Align(
-                      alignment: Alignment.centerLeft,
-                      child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: actionsFor(constraints.maxWidth))),
-                ]));
-      }
+      final actionWidth = constraints.maxWidth - 96;
       return Padding(
-          padding: const EdgeInsets.only(bottom: 6),
-          child:
-              Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-            Row(children: [
-              ConstrainedBox(
-                  constraints:
-                      BoxConstraints(maxWidth: constraints.maxWidth * .4),
-                  child: _breadcrumbBar(context, hasBucket: hasBucket)),
-              Expanded(
-                  child: LayoutBuilder(
-                      builder: (context, area) => Align(
-                          alignment: Alignment.centerRight,
-                          child: SingleChildScrollView(
-                              scrollDirection: Axis.horizontal,
-                              reverse: true,
-                              child: actionsFor(area.maxWidth))))),
-              inspector,
-            ]),
-            const SizedBox(height: 6),
-            _searchField(context, hasBucket: hasBucket),
-          ]));
+        padding: const EdgeInsets.only(bottom: 8),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Row(children: [
+            Expanded(child: _breadcrumbBar(context, hasBucket: hasBucket)),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxWidth: actionWidth.clamp(0, 960).toDouble()),
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                reverse: true,
+                child: actionsFor(actionWidth),
+              ),
+            ),
+            inspector,
+          ]),
+          const SizedBox(height: 6),
+          _searchField(context, hasBucket: hasBucket),
+        ]),
+      );
     });
   }
 
   Widget _browseActions(BuildContext context,
-      {required bool hasBucket, required bool busy}) {
+      {required bool hasBucket, required bool busy, required bool labeled}) {
     final c = controller;
+    final uploading = c.isBusy('upload');
+    final uploadLabel = uploading ? 'Stop upload' : 'Upload';
+    const uploadKey = ValueKey('object-upload-button');
+    const viewKey = ValueKey('object-view-tools');
+    final uploadIcon = Icon(uploading ? Icons.stop_circle_outlined : Icons.upload_file);
+    final viewIcon = Icon(_viewExpanded ? Icons.expand_less : Icons.tune);
+    void toggleView() => setState(() => _viewExpanded = !_viewExpanded);
     return Row(mainAxisSize: MainAxisSize.min, children: [
-      Builder(
-          builder: (buttonContext) => FilledButton.icon(
-              key: const ValueKey('object-upload-button'),
-              onPressed: hasBucket && !c.isBusy('upload')
-                  ? () => onUpload(buttonContext)
-                  : null,
-              icon: const Icon(Icons.upload_file),
-              label: const Text('Upload'))),
-      const SizedBox(width: 8),
+      Builder(builder: (buttonContext) {
+        final action = uploading
+            ? c.canCancelForegroundTransfer('upload')
+                ? () => c.cancelForegroundTransfer('upload')
+                : null
+            : hasBucket ? () => onUpload(buttonContext) : null;
+        return labeled
+            ? FilledButton.icon(
+                key: uploadKey, onPressed: action,
+                icon: uploadIcon, label: Text(uploadLabel))
+            : IconButton.filled(
+                key: uploadKey, tooltip: uploadLabel, onPressed: action, icon: uploadIcon);
+      }),
+      SizedBox(width: labeled ? 8 : 4),
       MergeSemantics(
           child: Semantics(
         expanded: _viewExpanded,
-        child: OutlinedButton.icon(
-          key: const ValueKey('object-view-tools'),
-          onPressed: () => setState(() => _viewExpanded = !_viewExpanded),
-          icon: Icon(_viewExpanded ? Icons.expand_less : Icons.tune),
-          label: const Text('View tools'),
-        ),
+        child: labeled
+            ? OutlinedButton.icon(key: viewKey, onPressed: toggleView,
+                icon: viewIcon, label: const Text('View tools'))
+            : IconButton.outlined(key: viewKey, onPressed: toggleView,
+                icon: viewIcon, tooltip: 'View tools'),
       )),
       IconButton(
           tooltip: busy ? 'Cancel listing' : 'Refresh object list',
@@ -626,6 +580,18 @@ class _ObjectPanelState extends State<ObjectPanel> {
                     onPressed: c.isBusy('download')
                         ? null
                         : () => c.startSampleDownload(encryptedCopy: true)),
+              if (canDownload && c.profileCapability('storage.admin'))
+                IconButton(
+                  tooltip: keys.isEmpty ? 'Manage object' : 'Manage selected objects',
+                  onPressed: widget.onManage,
+                  icon: const Icon(Icons.tune),
+                ),
+              if (c.canCancelForegroundTransfer('download'))
+                IconButton(
+                  tooltip: 'Stop download',
+                  onPressed: () => c.cancelForegroundTransfer('download'),
+                  icon: const Icon(Icons.stop_circle_outlined),
+                ),
               if (labeled) ...[
                 OutlinedButton.icon(
                     onPressed: canDownload && !c.isBusy('download')

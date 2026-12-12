@@ -1507,9 +1507,12 @@ class DesktopSidecarEngineService
     ListingCancellation? cancellation,
     bool traceBodies = true,
   }) async {
-    ActionScope.current?.check();
-    cancellation ??= ActionScope.current;
+    final scope = ActionScope.current;
+    final transfer = method == 'startUpload' || method == 'startDownload';
+    scope?.check();
+    if (!transfer) cancellation ??= scope;
     final engineRoot = await _resolveEngineRoot();
+    scope?.check();
     if (cancellation?.isCancelled ?? false) throw const ListingCancelled();
     final requestId =
         '${DateTime.now().microsecondsSinceEpoch}-${++_requestSequence}';
@@ -1559,14 +1562,15 @@ class DesktopSidecarEngineService
     late final DesktopEngineHostResponse response;
     try {
       response = await _host.send(
-        listingCancellation: cancellation,
+        listingCancellation: transfer ? scope : cancellation,
         executablePath: _join(engineRoot, entry.executable),
         arguments: entry.arguments,
         workingDirectory: entry.workingDirectory == null
             ? engineRoot
             : _join(engineRoot, entry.workingDirectory!),
         request: request,
-        concurrentControls: entry.id == 'python' || entry.id == 'java',
+        concurrentControls:
+            const {'python', 'java', 'go', 'rust', 'rust-raw'}.contains(entry.id),
         timeout: method == 'health'
             ? const Duration(seconds: 15)
             : {'copyObject', 'moveObject'}.contains(method) ||
@@ -1624,7 +1628,7 @@ class DesktopSidecarEngineService
     final payload = Map<String, Object?>.from(
         DiagnosticSafety.forNameEncryptedRequest(response.payload, params)
             as Map);
-    ActionScope.current?.check();
+    if (!transfer) scope?.check();
     final ok = payload['ok'] as bool? ?? false;
     if (!ok) {
       final error = Map<String, Object?>.from(

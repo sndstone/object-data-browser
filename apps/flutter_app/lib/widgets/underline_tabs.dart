@@ -12,7 +12,7 @@ class UnderlineTab<T> {
 /// A single row of text tabs with an underline indicator. Tabs that do not
 /// belong in the row are offered through a trailing overflow menu; an active
 /// overflow tab is shown in the row so the current view is always visible.
-class UnderlineTabs<T> extends StatelessWidget {
+class UnderlineTabs<T> extends StatefulWidget {
   const UnderlineTabs({
     super.key,
     required this.tabs,
@@ -20,6 +20,7 @@ class UnderlineTabs<T> extends StatelessWidget {
     required this.onChanged,
     this.overflow = const [],
     this.overflowTooltip = 'More views',
+    this.fitOverflow = false,
   });
 
   final List<UnderlineTab<T>> tabs;
@@ -27,20 +28,76 @@ class UnderlineTabs<T> extends StatelessWidget {
   final T selected;
   final ValueChanged<T> onChanged;
   final String overflowTooltip;
+  final bool fitOverflow;
+
+  @override
+  State<UnderlineTabs<T>> createState() => _UnderlineTabsState<T>();
+}
+
+class _UnderlineTabsState<T> extends State<UnderlineTabs<T>> {
+  bool? _showSecondPage;
+
+  @override
+  void didUpdateWidget(covariant UnderlineTabs<T> oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.selected != oldWidget.selected) _showSecondPage = null;
+  }
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final visible = [
-      ...tabs,
-      ...overflow.where((tab) => tab.value == selected),
-    ];
-    final hidden = overflow.where((tab) => tab.value != selected).toList();
     // Reserve the bolder label width in both states so emphasis never shifts
     // adjacent tabs when the original, immediate selection highlight changes.
-    final widths = [
-      for (final tab in visible) _tabWidth(context, tab),
-    ];
+    final widths = {
+      for (final tab in [...widget.tabs, ...widget.overflow])
+        tab.value: _tabWidth(context, tab),
+    };
+    return LayoutBuilder(builder: (context, constraints) {
+      final visible = [...widget.tabs];
+      final hidden = [...widget.overflow];
+      var inRow = visible.fold(0.0, (sum, tab) => sum + widths[tab.value]!);
+      const controlWidth = 48.0;
+      if (widget.fitOverflow) {
+        final total =
+            hidden.fold(inRow, (sum, tab) => sum + widths[tab.value]!);
+        if (total <= constraints.maxWidth) {
+          visible.addAll(hidden);
+          hidden.clear();
+        } else {
+          while (hidden.length > 2 &&
+              inRow + widths[hidden.first.value]! + controlWidth <=
+                  constraints.maxWidth) {
+            final added = hidden.removeAt(0);
+            visible.add(added);
+            inRow += widths[added.value]!;
+          }
+        }
+      }
+      final page = widget.fitOverflow &&
+          hidden.length == 2 &&
+          inRow + controlWidth <= constraints.maxWidth &&
+          hidden.fold(0.0, (sum, tab) => sum + widths[tab.value]!) +
+                  controlWidth <=
+              constraints.maxWidth;
+      final activeHidden = hidden.any((tab) => tab.value == widget.selected);
+      final second = page && (_showSecondPage ?? activeHidden);
+      if (!page && activeHidden) {
+        final index = hidden.indexWhere((tab) => tab.value == widget.selected);
+        visible.add(hidden.removeAt(index));
+      }
+      return _row(context, widths, second ? hidden : visible, hidden,
+          page: page, second: second);
+    });
+  }
+
+  Widget _row(
+    BuildContext context,
+    Map<T, double> widths,
+    List<UnderlineTab<T>> visible,
+    List<UnderlineTab<T>> hidden, {
+    required bool page,
+    required bool second,
+  }) {
+    final theme = Theme.of(context);
     return DecoratedBox(
       decoration: BoxDecoration(
         border: Border(
@@ -53,25 +110,32 @@ class UnderlineTabs<T> extends StatelessWidget {
             child: Row(children: [
               for (var i = 0; i < visible.length; i++)
                 SizedBox(
-                    width: widths[i],
+                    width: widths[visible[i].value],
                     child: _tab(context, visible[i], i, visible.length)),
             ]),
           ),
         ),
-        if (hidden.isNotEmpty)
+        if (page)
+          IconButton(
+            tooltip:
+                second ? 'Previous inspector views' : 'Next inspector views',
+            icon: Icon(second ? Icons.chevron_left : Icons.chevron_right),
+            onPressed: () => setState(() => _showSecondPage = !second),
+          )
+        else if (hidden.isNotEmpty)
           PopupMenuButton<T>(
-            tooltip: overflowTooltip,
+            tooltip: widget.overflowTooltip,
             icon: const Icon(Icons.more_horiz),
             position: PopupMenuPosition.under,
             offset: const Offset(0, AppMenuStyle.anchorGap),
             popUpAnimationStyle: AppMenuStyle.animationFor(context),
-            onSelected: onChanged,
+            onSelected: widget.onChanged,
             itemBuilder: (_) => [
               for (final tab in hidden)
                 appMenuItem(
                     value: tab.value,
                     label: tab.label,
-                    selected: tab.value == selected),
+                    selected: tab.value == widget.selected),
             ],
           ),
       ]),
@@ -96,15 +160,15 @@ class UnderlineTabs<T> extends StatelessWidget {
 
   Widget _tab(BuildContext context, UnderlineTab<T> tab, int index, int count) {
     final theme = Theme.of(context);
-    final active = tab.value == selected;
+    final active = tab.value == widget.selected;
     final color =
         active ? theme.colorScheme.primary : theme.colorScheme.onSurfaceVariant;
     return NavigationItem(
       label: '${tab.label}, tab ${index + 1} of $count',
       selected: active,
-      onActivate: () => onChanged(tab.value),
+      onActivate: () => widget.onChanged(tab.value),
       child: InkWell(
-        onTap: () => onChanged(tab.value),
+        onTap: () => widget.onChanged(tab.value),
         child: Container(
           constraints: const BoxConstraints(minHeight: 40),
           padding: const EdgeInsets.symmetric(horizontal: 10),

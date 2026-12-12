@@ -35,7 +35,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
-const engineVersion = "2.4.0"
+const engineVersion = "2.4.1"
 
 var supportedMethods = []string{
 	"health", "getCapabilities", "testProfile", "listBuckets",
@@ -129,6 +129,24 @@ func emitStructuredLog(level, category, message, source string) {
 }
 
 func main() {
+	requests := make(chan request, 32)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for req := range requests {
+			switch req.Method {
+			case "startUpload":
+				result, err := runTransfer(req, "upload")
+				writeResult(req, result, err)
+			case "startDownload":
+				result, err := runTransfer(req, "download")
+				writeResult(req, result, err)
+			default:
+				result, err := dispatchRequest(req)
+				writeResult(req, result, err)
+			}
+		}
+	}()
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
@@ -146,27 +164,31 @@ func main() {
 			req.Params = map[string]interface{}{}
 		}
 
-		result, err := dispatchRequest(req)
-		if err != nil {
-			mapped := mapError(err)
-			writeJSON(response{
-				RequestID: req.RequestID,
-				OK:        false,
-				Error:     mapped,
-			})
+		if req.Method == "cancelTransfer" {
+			result, err := dispatchRequest(req)
+			writeResult(req, result, err)
 			continue
 		}
-
-		writeJSON(response{
-			RequestID: req.RequestID,
-			OK:        true,
-			Result:    result,
-		})
+		select {
+		case requests <- req:
+		default:
+			writeResult(req, nil, &sidecarError{Code: "overloaded", Message: "Go engine request queue is full."})
+		}
 	}
+	close(requests)
+	<-done
 	if err := scanner.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, "S3_BROWSER_FATAL failed to read from stdin: "+err.Error())
 		os.Exit(1)
 	}
+}
+
+func writeResult(req request, result map[string]interface{}, err error) {
+	if err != nil {
+		writeJSON(response{RequestID: req.RequestID, OK: false, Error: mapError(err)})
+		return
+	}
+	writeJSON(response{RequestID: req.RequestID, OK: true, Result: result})
 }
 
 // dispatchRequest wraps handleRequest with panic recovery so a panic in one
@@ -294,8 +316,10 @@ func handleRequest(req request) (map[string]interface{}, error) {
 		return startUpload(req.Params)
 	case "startDownload":
 		return startDownload(req.Params)
-	case "pauseTransfer", "resumeTransfer", "cancelTransfer":
-		return nil, &sidecarError{Code: "unsupported_feature", Message: "Interactive transfer control is unavailable in the sequential Go engine."}
+	case "cancelTransfer":
+		return cancelActiveTransfer(req.Params)
+	case "pauseTransfer", "resumeTransfer":
+		return nil, &sidecarError{Code: "unsupported_feature", Message: "The Go engine does not support pausing or resuming transfers."}
 	case "generatePresignedUrl":
 		return generatePresignedURL(req.Params)
 	case "runPutTestData":
@@ -1576,7 +1600,7 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 		if secrets := clientEncryptionSecrets(params); len(secrets) > 0 {
 			job = redactEncryptionValues(redactEncryptionFields(job), secrets).(map[string]interface{})
 		}
-		emitTransferEvent(job)
+		reportTransfer(params, job)
 	}
 	ce, err := parseClientEncryption(params, true)
 	if err != nil {
@@ -1586,6 +1610,7 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 	if err != nil {
 		return nil, err
 	}
+	ctx = transferContext(params, ctx)
 	client, err = encryptedS3Client(params, p, client, false)
 	if err != nil {
 		return nil, err
@@ -1610,6 +1635,9 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 	usesMultipart := false
 	sources := make(map[string]os.FileInfo, len(filePaths))
 	for _, filePath := range filePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		info, statErr := os.Stat(filePath)
 		if statErr != nil {
 			return nil, statErr
@@ -1631,7 +1659,7 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 			partsTotal += int((storedSize + chunkBytes - 1) / chunkBytes)
 		}
 	}
-	jobID := fmt.Sprintf("upload-%d", time.Now().UnixNano())
+	jobID := transferID(params, "upload")
 	label := fmt.Sprintf("Upload %d file(s) to %s", len(filePaths), bucketName)
 	outputLines := []string{fmt.Sprintf("Queued %d file(s) for upload to %s.", len(filePaths), bucketName)}
 	bytesTransferred := int64(0)
@@ -1647,6 +1675,9 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 	}
 	emitProgress(buildTransferJob(jobID, label, "upload", 0, "queued", bytesTransferred, totalBytes, transferStrategyLabel("upload", usesMultipart), filepath.Base(filePaths[0]), len(filePaths), itemsCompleted, partSize, partDone, partCount, true, false, true, append([]string{}, outputLines...)))
 	for _, filePath := range filePaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		handle, openErr := os.Open(filePath)
 		if openErr != nil {
 			return nil, openErr
@@ -1680,7 +1711,7 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 		}
 		outputLines = append(outputLines, fmt.Sprintf("Uploading %s (%d bytes) to %s.", info.Name(), fileSize, targetKey))
 		if fileSize >= thresholdBytes {
-			createOutput, createErr := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+			createOutput, createErr := client.CreateMultipartUpload(context.WithoutCancel(ctx), &s3.CreateMultipartUploadInput{
 				Bucket: aws.String(bucketName),
 				Key:    aws.String(targetKey),
 			})
@@ -1761,29 +1792,37 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 			cancelWorkers()
 			if uploadErr == nil {
 				uploadErr = verifyUploadSource(handle, filePath, sources[filePath])
+				if uploadErr == nil {
+					uploadErr = ctx.Err()
+				}
 			}
 			if uploadErr != nil {
-				_, _ = client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{
+				_, abortErr := client.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{
 					Bucket:   aws.String(bucketName),
 					Key:      aws.String(targetKey),
 					UploadId: createOutput.UploadId,
 				})
+				if abortErr != nil && awsErrorCode(abortErr) != "NoSuchUpload" {
+					markUnconfirmedTransfer(ctx)
+				}
 				handle.Close()
 				return nil, uploadErr
 			}
 			sort.Slice(completed, func(i, j int) bool {
 				return aws.ToInt32(completed[i].PartNumber) < aws.ToInt32(completed[j].PartNumber)
 			})
-			_, err = client.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-				Bucket:   aws.String(bucketName),
-				Key:      aws.String(targetKey),
-				UploadId: createOutput.UploadId,
-				MultipartUpload: &types.CompletedMultipartUpload{
-					Parts: completed,
-				},
+			_, err = commitTransfer(ctx, func(commitCtx context.Context) (*s3.CompleteMultipartUploadOutput, error) {
+				return client.CompleteMultipartUpload(commitCtx, &s3.CompleteMultipartUploadInput{
+					Bucket:   aws.String(bucketName),
+					Key:      aws.String(targetKey),
+					UploadId: createOutput.UploadId,
+					MultipartUpload: &types.CompletedMultipartUpload{
+						Parts: completed,
+					},
+				})
 			})
 			if err != nil {
-				_, _ = client.AbortMultipartUpload(ctx, &s3.AbortMultipartUploadInput{Bucket: aws.String(bucketName), Key: aws.String(targetKey), UploadId: createOutput.UploadId})
+				_, _ = client.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{Bucket: aws.String(bucketName), Key: aws.String(targetKey), UploadId: createOutput.UploadId})
 			}
 		} else {
 			var body io.Reader = handle
@@ -1792,11 +1831,13 @@ func startUpload(params map[string]interface{}) (result map[string]interface{}, 
 				body = io.NewSectionReader(source, 0, fileSize)
 				contentLength = aws.Int64(fileSize)
 			}
-			_, err = client.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:        aws.String(bucketName),
-				Key:           aws.String(targetKey),
-				Body:          body,
-				ContentLength: contentLength,
+			_, err = commitTransfer(ctx, func(commitCtx context.Context) (*s3.PutObjectOutput, error) {
+				return client.PutObject(commitCtx, &s3.PutObjectInput{
+					Bucket:        aws.String(bucketName),
+					Key:           aws.String(targetKey),
+					Body:          body,
+					ContentLength: contentLength,
+				})
 			})
 			bytesTransferred += fileSize
 		}
@@ -1821,7 +1862,7 @@ func startDownload(params map[string]interface{}) (result map[string]interface{}
 		if secrets := clientEncryptionSecrets(params); len(secrets) > 0 {
 			job = redactEncryptionValues(redactEncryptionFields(job), secrets).(map[string]interface{})
 		}
-		emitTransferEvent(job)
+		reportTransfer(params, job)
 	}
 	ce, err := parseClientEncryption(params, false)
 	if err != nil {
@@ -1831,6 +1872,7 @@ func startDownload(params map[string]interface{}) (result map[string]interface{}
 	if err != nil {
 		return nil, err
 	}
+	ctx = transferContext(params, ctx)
 	client, err = encryptedS3Client(params, p, client, false)
 	if err != nil {
 		return nil, err
@@ -1910,7 +1952,7 @@ func startDownload(params map[string]interface{}) (result map[string]interface{}
 			}
 		}
 	}
-	jobID := fmt.Sprintf("download-%d", time.Now().UnixNano())
+	jobID := transferID(params, "download")
 	label := fmt.Sprintf("Download %d object(s) from %s", len(keys), bucketName)
 	outputLines := []string{fmt.Sprintf("Queued %d object(s) for download to %s.", len(keys), destinationPath)}
 	bytesTransferred := int64(0)
@@ -1934,6 +1976,9 @@ func startDownload(params map[string]interface{}) (result map[string]interface{}
 	progressGate := newTransferProgressGate(params)
 	emitProgress(buildTransferJob(jobID, label, "download", 0, "queued", bytesTransferred, totalBytes, transferStrategyLabel("download", usesMultipart), keys[0], len(keys), itemsCompleted, partSize, partDone, partCount, true, false, true, append([]string{}, outputLines...)))
 	for _, key := range keys {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		size := objectSizes[key]
 		beforeObject := bytesTransferred
 		handle, createErr := os.CreateTemp(destinationPath, ".odb-*.part")
@@ -2119,6 +2164,9 @@ func startDownload(params map[string]interface{}) (result map[string]interface{}
 		if err = handle.Close(); err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		finalPath, publishErr := destination.publish(target, ce.downloadName(key), asString(params["conflictPolicy"]))
 		if publishErr != nil {
 			return nil, publishErr
@@ -2187,21 +2235,9 @@ func buildTransferJob(jobID, label, direction string, progress float64, status s
 		"partsTotal":       partsTotal,
 		"canPause":         false,
 		"canResume":        false,
-		"canCancel":        false,
+		"canCancel":        canCancel && (status == "queued" || status == "running"),
 		"outputLines":      outputLines,
 	}
-}
-
-func transferControl(params map[string]interface{}, action string) map[string]interface{} {
-	jobID := strings.TrimSpace(asString(params["jobId"]))
-	if jobID == "" {
-		jobID = fmt.Sprintf("transfer-%d", time.Now().UnixNano())
-	}
-	progress := 0.0
-	if action == "cancelled" {
-		progress = 1.0
-	}
-	return buildTransferJob(jobID, "Transfer "+action, "transfer", progress, action, 0, 0, "", "", 0, 0, nil, nil, nil, false, false, false, []string{fmt.Sprintf("Transfer %s.", action)})
 }
 
 func emitTransferEvent(job map[string]interface{}) {

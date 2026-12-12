@@ -73,7 +73,7 @@ class MockEngineService
       id: 'rust-raw',
       label: 'Rust Raw HTTP Engine',
       language: 'Rust',
-      version: '2.4.0',
+      version: '2.4.1',
       available: true,
       desktopSupported: true,
       mobileSupported: false,
