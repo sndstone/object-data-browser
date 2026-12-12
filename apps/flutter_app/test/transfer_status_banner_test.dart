@@ -53,6 +53,56 @@ class _ControlEngine extends MockEngineService {
   }
 }
 
+class _PartialUploadEngine extends MockEngineService {
+  final secondStarted = Completer<void>();
+  final finishSecond = Completer<void>();
+  final uploaded = <ObjectEntry>[];
+  int requests = 0;
+
+  @override
+  Future<TransferJob> startUpload({
+    required String engineId,
+    required EndpointProfile profile,
+    required String bucketName,
+    required String prefix,
+    required List<String> filePaths,
+    required Map<String, String> objectKeyByPath,
+    required int multipartThresholdMiB,
+    required int multipartChunkMiB,
+    Map<String, Object?>? clientEncryption,
+    ObjectEncryption? encryption,
+  }) async {
+    requests++;
+    if (requests == 2) {
+      secondStarted.complete();
+      await finishSecond.future;
+      return _job('cancelled', 0, 0, id: 'second');
+    }
+    final name = objectKeyByPath[filePaths.single]!;
+    uploaded.add(ObjectEntry(
+        key: '$prefix$name',
+        name: name,
+        size: 1,
+        storageClass: 'STANDARD',
+        modifiedAt: DateTime(2026),
+        isFolder: false));
+    return _job('completed', 1, 1, id: 'first');
+  }
+
+  @override
+  Future<ObjectListResult> listObjects({
+    required String engineId,
+    required EndpointProfile profile,
+    required String bucketName,
+    required String prefix,
+    required bool flat,
+    ListCursor? cursor,
+  }) async =>
+      ObjectListResult(
+          items: List.of(uploaded),
+          cursor: const ListCursor(value: null, hasMore: false));
+}
+
 const _settings = AppSettings(
   darkMode: false,
   defaultEngineId: 'rust',
@@ -99,9 +149,9 @@ const _profile = EndpointProfile(
 );
 
 TransferJob _job(String status, double progress, int bytes,
-        {String direction = 'upload', int? itemCount}) =>
+        {String direction = 'upload', int? itemCount, String id = 'job'}) =>
     TransferJob(
-        id: 'job',
+        id: id,
         label: 'job',
         direction: direction,
         progress: progress,
@@ -225,6 +275,41 @@ void main() {
     expect(c.bannerMessage, 'Upload paused');
     expect(c.bannerSeverity, BannerSeverity.info);
     expect(c.bannerTransferStatus?.phase, TransferStatusPhase.paused);
+  });
+
+  test('cancelling an upload batch refreshes the successfully uploaded files',
+      () async {
+    final dir = await Directory.systemTemp.createTemp('partial-upload');
+    addTearDown(() => dir.delete(recursive: true));
+    final files = {
+      for (final name in ['a.bin', 'b.bin', 'c.bin'])
+        (File('${dir.path}/$name')..writeAsBytesSync([0])).path: name,
+    };
+    final engine = _PartialUploadEngine();
+    final controller = AppController(
+        engineService: engine,
+        initialSettings: _settings,
+        initialProfiles: const [_profile]);
+    addTearDown(controller.dispose);
+    await controller.initialize();
+    expect(controller.objects, isEmpty);
+
+    final uploading = controller.startSampleUpload(files.keys.toList(),
+        objectKeyByPath: files);
+    await engine.secondStarted.future;
+    controller.cancelForegroundTransfer('upload');
+    engine.finishSecond.complete();
+    await uploading;
+    await Future<void>.delayed(Duration.zero);
+
+    expect(engine.requests, 2);
+    expect(controller.transferJobs.single.status, 'cancelled');
+    expect(controller.transferJobs.single.itemsCompleted, 1);
+    expect(controller.objects.map((object) => object.key), ['a.bin']);
+    expect(
+        controller.bannerTransferStatus?.phase, TransferStatusPhase.cancelled);
+    expect(
+        controller.bannerMessage, 'Upload cancelled · object list refreshed');
   });
 
   Widget host(TransferStatusSpec spec) => MaterialApp(

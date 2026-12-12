@@ -6141,10 +6141,9 @@ class AppController extends ChangeNotifier {
     final status = job.status.toLowerCase();
     final partial = (status == 'cancelled' || status == 'canceled') &&
         (job.itemsCompleted ?? 0) > 0;
-    if (!partial && (status == 'failed' ||
-        status == 'error' ||
-        status == 'cancelled' ||
-        status == 'canceled' || status == 'unknown')) {
+    if (!partial &&
+        const {'failed', 'error', 'cancelled', 'canceled', 'unknown'}
+            .contains(status)) {
       _pendingUploadRelists.remove(job.id);
       return;
     }
@@ -6155,31 +6154,46 @@ class AppController extends ChangeNotifier {
     if (pending == null || !settings.relistObjectsAfterMutation) {
       return;
     }
-    unawaited(_relistObjectsAfterCompletedUpload(job, pending));
+    // A stopped transfer can still have committed files to show.
+    final relist = ActionScope(inheritParent: false);
+    unawaited(relist
+        .run(() => _relistObjectsAfterUpload(job, pending))
+        .whenComplete(relist.dispose));
   }
 
-  Future<void> _relistObjectsAfterCompletedUpload(
+  Future<void> _relistObjectsAfterUpload(
     TransferJob job,
     _PendingObjectRelist pending,
   ) async {
-    if (selectedProfile?.id != pending.profileId ||
-        selectedBucket?.name != pending.bucketName) {
+    bool isSelectedBucket() => selectedProfile?.id == pending.profileId &&
+        selectedBucket?.name == pending.bucketName;
+    if (_disposed || !isSelectedBucket() || isBusy('refresh-objects')) {
       return;
     }
     _addEvent(
       level: 'INFO',
       category: 'Objects',
       message:
-          'Upload job ${job.id} completed; refreshing object list for prefix "${pending.prefix}".',
+          'Refreshing object list for prefix "${pending.prefix}" after upload ${job.id}.',
       includeSelectionContext: true,
       source: 'object-browser',
     );
+    final errors = _guardErrorSequence;
     await refreshObjects(prefix: pending.prefix, listAll: pending.listAll);
-    // Return the banner to the finished transfer so its completed indicator
-    // stays in place after the listing replaced it.
+    if (_disposed ||
+        !isSelectedBucket() ||
+        currentPrefix != pending.prefix ||
+        ActionScope.current?.listingCancelled == true ||
+        _guardErrorSequence != errors ||
+        objectListingError != null) {
+      return;
+    }
+    // Keep the finished transfer indicator after the listing replaces it.
     bannerTaskId = job.id;
     bannerMessage = '${transferBannerMessage(job)} · object list refreshed';
-    bannerSeverity = BannerSeverity.success;
+    bannerSeverity = job.status == 'completed'
+        ? BannerSeverity.success
+        : BannerSeverity.info;
     notifyListeners();
   }
 
