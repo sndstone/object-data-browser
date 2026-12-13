@@ -1,6 +1,6 @@
 # Object Data Browser
 
-Object Data Browser 2.4.1 browses S3-compatible storage, AWS S3, Azure Blob Storage and native Google Cloud Storage. The Flutter app runs on Windows, macOS, Linux, Android and iOS. Desktop users can select Python, Go, Rust AWS SDK, [Rust Raw HTTP](docs/rust-raw-engine.md) or Java.
+Object Data Browser 2.4.2 browses S3-compatible storage, AWS S3, Azure Blob Storage and native Google Cloud Storage. The Flutter app runs on Windows, macOS, Linux, Android and iOS. Desktop users can select Python, Go, Rust AWS SDK, [Rust Raw HTTP](docs/rust-raw-engine.md) or Java.
 
 ![Object browser in dark mode, with buckets, object listing, and a JSON object's details](docs/screenshots/browser-dark.png)
 
@@ -10,16 +10,26 @@ Object Data Browser 2.4.1 browses S3-compatible storage, AWS S3, Azure Blob Stor
 - Upload and download files with multipart transfers; copy, move, rename, and delete objects.
 - Inspect metadata, headers, and tags. Preview highlighted source, images, and static HTML.
 - Manage bucket policies, lifecycle rules, versioning, Object Lock, retention, and legal holds where supported.
-- Run storage benchmarks, export results to CSV, and inspect jobs and request logs.
+- Compare benchmark runs, inspect latency and throughput, export CSV or JSON, and check S3 API compatibility across engines.
 - Save endpoint profiles, choose startup defaults, and switch between light and dark themes.
 
 On desktop, Azure and native Google Cloud Storage data operations require Python or Go. Rust Raw HTTP supports S3 with access keys and an optional session token. Use an SDK engine for AWS credential providers. Pause, resume and cancel depend on the job and engine. Stopping queued files can leave a request in flight. See the [feature matrix](docs/FEATURE_MATRIX.md) for provider and transfer limits.
 
 ## Screenshots
 
-| Benchmark setup | Benchmark results |
+These screenshots use sample data. Select an image to see it at full size.
+
+| Benchmark setup | Live benchmark |
 | --- | --- |
-| [![Benchmark configuration with presets, a custom workload mix, and run controls](docs/screenshots/benchmark-configure-light.png)](docs/screenshots/benchmark-configure-light.png) | [![Demo benchmark results with throughput chart, latency metrics, and run history](docs/screenshots/benchmark-results-light.png)](docs/screenshots/benchmark-results-light.png) |
+| [![Benchmark setup](docs/screenshots/benchmark-configure-light.png)](docs/screenshots/benchmark-configure-light.png) | [![Live benchmark](docs/screenshots/benchmark-run-light.png)](docs/screenshots/benchmark-run-light.png) |
+
+| Results overview | Latency and throughput details |
+| --- | --- |
+| [![Results overview](docs/screenshots/benchmark-results-light.png)](docs/screenshots/benchmark-results-light.png) | [![Latency and throughput details](docs/screenshots/benchmark-details-light.png)](docs/screenshots/benchmark-details-light.png) |
+
+| Run comparison | S3 compatibility matrix |
+| --- | --- |
+| [![Run comparison](docs/screenshots/benchmark-history-light.png)](docs/screenshots/benchmark-history-light.png) | [![S3 compatibility matrix](docs/screenshots/benchmark-matrix-light.png)](docs/screenshots/benchmark-matrix-light.png) |
 
 | Jobs and transfer status | Event Log |
 | --- | --- |
@@ -40,17 +50,16 @@ Screenshots show the Windows layout with fictional data. Benchmark figures illus
 
 Get installers and checksums from [GitHub Releases](https://github.com/sndstone/object-data-browser/releases).
 
-### Earlier development builds
-
-These links cover older builds, including the [2.3.5 macOS development prerelease](https://github.com/sndstone/object-data-browser/releases/tag/v2.3.5). They predate the current source version.
+### 2.4.2 development prerelease
 
 | Platform | Package |
 | --- | --- |
-| macOS Apple Silicon, 13+ | [2.3.5 development DMG](https://github.com/sndstone/object-data-browser/releases/download/v2.3.5/object-data-browser-macos-2.3.5-arm64-dev.dmg), ad-hoc signed and not notarized |
-| Windows x64 | [2.3.4 MSI](https://github.com/sndstone/object-data-browser/releases/tag/v2.3.4), unsigned development build |
-| Linux x64 / ARM64 | [2.3.3 DEB and RPM](https://github.com/sndstone/object-data-browser/releases/tag/v2.3.3); glibc 2.31 or newer |
+| macOS 13+ on Apple Silicon | [Development DMG](https://github.com/sndstone/object-data-browser/releases/download/v2.4.2/object-data-browser-macos-2.4.2-build7-arm64-dev.dmg) |
+| Windows x64 | [Per-user MSI](https://github.com/sndstone/object-data-browser/releases/download/v2.4.2/object-data-browser-windows-2.4.2-x64.msi) or [portable EXE](https://github.com/sndstone/object-data-browser/releases/download/v2.4.2/object-data-browser-windows-2.4.2-build7-x64-portable.exe) |
 
-Use the DEB on Linux Mint 20 or newer. Updating a macOS development build may require renewed Keychain authorization or credential re-entry. These DMGs are development artifacts and do not provide an update-stable Developer ID identity. No new Windows, Linux, Android or iOS installers are included in 2.3.5. See the [verification scope](docs/2.3.5-verification.md).
+These downloads are for testing. The Mac app is ad hoc signed and unnotarized. Gatekeeper may block it, and an update may require renewed Keychain authorization or credential re-entry. Both Windows packages are unsigned. See the [release notes and SHA-256 checksums](https://github.com/sndstone/object-data-browser/releases/tag/v2.4.2).
+
+For Linux and Android, see the [2.4.1 downloads](https://github.com/sndstone/object-data-browser/releases/tag/v2.4.1).
 
 ## Connect
 

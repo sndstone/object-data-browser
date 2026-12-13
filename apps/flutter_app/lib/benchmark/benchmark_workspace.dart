@@ -1,3 +1,6 @@
+import 'package:flutter/services.dart' show Clipboard, ClipboardData;
+import 'benchmark_history_panel.dart';
+import 'benchmark_percentiles.dart';
 import '../widgets/controller_content_frame.dart';
 import 'benchmark_metrics.dart';
 import 'operation_mix_bar.dart';
@@ -33,6 +36,8 @@ enum _BenchmarkPreviewSection {
   normalizedLatency,
   sizes,
   checksums,
+  metrics,
+  files,
 }
 
 enum _BenchmarkLineStyle {
@@ -107,6 +112,12 @@ class _BenchmarkPreset {
   final int durationSeconds;
   final int maxPoolConnections;
 
+  int workersFor(String engineId) =>
+      math.min(concurrentThreads, BenchmarkConfig.workerLimit(engineId));
+
+  String tooltipFor(String engineId) =>
+      description.replaceFirst('{workers}', workersFor(engineId).toString());
+
   /// Only applied (and matched) when non-null; presets that do not care about
   /// these switches leave the user's current setting untouched.
   final bool? validateChecksum;
@@ -118,7 +129,7 @@ const List<_BenchmarkPreset> _benchmarkPresets = <_BenchmarkPreset>[
     id: 'quick-check',
     label: 'Quick check',
     description:
-        '1 MiB objects · 16 threads · 512 object pool · 30 s · read-heavy · 128 pool connections',
+        '1 MiB objects · {workers} threads · 512 object pool · 30 s · read-heavy · 128 pool connections',
     workloadType: 'read-heavy',
     objectSizes: <int>[1048576],
     concurrentThreads: 16,
@@ -130,7 +141,7 @@ const List<_BenchmarkPreset> _benchmarkPresets = <_BenchmarkPreset>[
     id: 'standard',
     label: 'Standard',
     description:
-        '64 KiB + 1 MiB + 8 MiB objects · 64 threads · 4096 object pool · 60 s · mixed · 512 pool connections',
+        '64 KiB + 1 MiB + 8 MiB objects · {workers} threads · 4096 object pool · 60 s · mixed · 512 pool connections',
     workloadType: 'mixed',
     objectSizes: <int>[65536, 1048576, 8388608],
     concurrentThreads: 64,
@@ -142,10 +153,10 @@ const List<_BenchmarkPreset> _benchmarkPresets = <_BenchmarkPreset>[
     id: 'throughput-stress',
     label: 'Throughput stress',
     description:
-        '16 MiB + 64 MiB objects · 128 threads · 2048 object pool · 300 s · write-heavy · 1024 pool connections · checksums off · reduced logging',
+        '16 MiB + 64 MiB objects · {workers} threads · 2048 object pool · 300 s · write-heavy · 1024 pool connections · checksums off · reduced logging',
     workloadType: 'write-heavy',
     objectSizes: <int>[16777216, 67108864],
-    concurrentThreads: 128,
+    concurrentThreads: 64,
     objectCount: 2048,
     durationSeconds: 300,
     maxPoolConnections: 1024,
@@ -154,12 +165,12 @@ const List<_BenchmarkPreset> _benchmarkPresets = <_BenchmarkPreset>[
   ),
   _BenchmarkPreset(
     id: 'iops-stress',
-    label: 'IOPS stress (small objects)',
+    label: 'IOPS stress',
     description:
-        '4 KiB + 16 KiB objects · 256 threads · 8192 object pool · 300 s · mixed · 1024 pool connections · checksums off · reduced logging',
+        '4 KiB + 16 KiB objects · {workers} threads · 8192 object pool · 300 s · mixed · 1024 pool connections · checksums off · reduced logging',
     workloadType: 'mixed',
     objectSizes: <int>[4096, 16384],
-    concurrentThreads: 256,
+    concurrentThreads: 64,
     objectCount: 8192,
     durationSeconds: 300,
     maxPoolConnections: 1024,
@@ -192,6 +203,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
   _SizeChartStyle _sizeChartStyle = _SizeChartStyle.bars;
   _LatencyMetric _latencyMetric = _LatencyMetric.average;
   _NormalizationTarget _normalizationTarget = _NormalizationTarget.mib1;
+  bool _byOperation = false;
   bool _overlapOperationMix = true;
   final Set<String> _enabledOperations = <String>{};
 
@@ -248,7 +260,8 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     if (_showConformance && _mode == _BenchmarkMode.conformance) {
       return Padding(
         padding: const EdgeInsets.all(10),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
           _modeSelector(),
           const SizedBox(height: 8),
           Expanded(child: ConformanceView(controller: controller)),
@@ -269,44 +282,18 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     return LayoutBuilder(builder: (context, constraints) {
       final duration = AppMotion.duration(context,
           enabled: controller.settings.enableAnimations, milliseconds: 200);
-      final wide = constraints.maxWidth >= 1180 &&
+      final wide = constraints.maxWidth >= 1100 &&
           MediaQuery.textScalerOf(context).scale(14) < 22;
       final run = controller.benchmarkRun;
       final preview = controller.selectedBenchmarkRun;
-      Widget panel = switch (_section) {
-        _BenchmarkSection.configure => wide
-            ? Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Expanded(
-                    flex: 7,
-                    child: _configPanel(context, controller.benchmarkDraft)),
-                const SizedBox(width: 10),
-                Expanded(flex: 4, child: _runPanel(context, run)),
-              ])
-            : _configPanel(context, controller.benchmarkDraft),
-        _BenchmarkSection.run => _runPanel(context, run),
-        _BenchmarkSection.results => wide
-            ? Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-                Expanded(flex: 8, child: _resultsPanel(context, preview)),
-                const SizedBox(width: 10),
-                Expanded(
-                    flex: 3,
-                    child: Column(children: [
-                      if (preview != null) ...[
-                        SizedBox(
-                            height: 220,
-                            child: Padding(
-                                padding: const EdgeInsets.all(4),
-                                child: _liveLogView(context, preview))),
-                        const SizedBox(height: 10),
-                      ],
-                      Expanded(
-                          child: _historyPanel(
-                              context, controller.benchmarkHistory)),
-                    ])),
-              ])
-            : _resultsPanel(context, preview),
-        _BenchmarkSection.history =>
-          _historyPanel(context, controller.benchmarkHistory),
+      final panel = switch (_section) {
+        _BenchmarkSection.configure =>
+          _configPanel(context, controller.benchmarkDraft, wide),
+        _BenchmarkSection.run => _dashboard(context, run, live: true),
+        _BenchmarkSection.results => _dashboard(context, preview, live: false),
+        _BenchmarkSection.history => BenchmarkHistoryPanel(
+            controller: controller,
+            onOpen: () => setState(() => _section = _BenchmarkSection.results)),
       };
       return Padding(
           padding: const EdgeInsets.all(10),
@@ -341,8 +328,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                       icon: Icons.history),
                 ]),
             const SizedBox(height: 8),
-            _runControls(context),
-            const SizedBox(height: 10),
+            if (_section == _BenchmarkSection.history &&
+                controller.benchmarkHistory.isEmpty)
+              _runControls(context),
             Expanded(
                 child: DirectionalSwitcher(
                     replaceContent: true,
@@ -357,7 +345,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     });
   }
 
-  Widget _runControls(BuildContext context) {
+  Widget _runControls(BuildContext context, {bool stretch = false}) {
     final run = controller.benchmarkRun;
     final starting = controller.isBusy('benchmark-start');
     final active = run != null &&
@@ -369,29 +357,47 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
           'resuming',
           'stopping'
         ].contains(run.status);
+    if (active && _section != _BenchmarkSection.run) {
+      return FilledButton.icon(
+          onPressed: () => setState(() => _section = _BenchmarkSection.run),
+          icon: const Icon(Icons.monitor_heart_outlined),
+          label: const Text('View active run'));
+    }
     return Wrap(
         spacing: 8,
         runSpacing: 8,
         crossAxisAlignment: WrapCrossAlignment.center,
         children: [
-          FilledButton.icon(
-              onPressed:
-                  controller.selectedProfile == null || starting || active
-                      ? null
-                      : () async {
-                          _flushBenchmarkEditors();
-                          await controller.startBenchmark();
-                          if (mounted && controller.benchmarkRun != null) {
-                            setState(() => _section = _BenchmarkSection.run);
-                          }
-                        },
-              icon: starting
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2))
-                  : const Icon(Icons.play_arrow),
-              label: Text(starting ? 'Starting…' : 'Start benchmark')),
+          if (!active || starting)
+            FilledButton.icon(
+                style: stretch
+                    ? FilledButton.styleFrom(
+                        minimumSize: const Size.fromHeight(42))
+                    : null,
+                onPressed: controller.selectedProfile == null ||
+                        starting ||
+                        active
+                    ? null
+                    : () async {
+                        final sizes = _fieldControllers['objectSizes'];
+                        if (sizes != null && _hasInvalidObjectSizes(sizes)) {
+                          return;
+                        }
+                        _flushBenchmarkEditors();
+                        await controller.startBenchmark();
+                        if (mounted &&
+                            controller.benchmarkRun != null &&
+                            controller.benchmarkRun != run) {
+                          setState(() => _section = _BenchmarkSection.run);
+                        }
+                      },
+                icon: starting
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2))
+                    : const Icon(Icons.play_arrow),
+                label: Text(starting ? 'Starting…' : 'Start benchmark')),
           if (run?.status == 'running')
             OutlinedButton.icon(
                 onPressed: controller.pauseBenchmark,
@@ -407,12 +413,11 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                 onPressed: controller.stopBenchmark,
                 icon: const Icon(Icons.stop),
                 label: const Text('Stop')),
-          if (run != null)
+          if (active)
             OutlinedButton.icon(
                 onPressed: starting ? null : controller.pollBenchmark,
                 icon: const Icon(Icons.sync),
                 label: const Text('Refresh status')),
-          if (run != null) _statusChip(context, run.status),
         ]);
   }
 
@@ -430,152 +435,60 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                   Expanded(child: trailing)
                 ]));
 
-  Widget _configPanel(BuildContext context, BenchmarkConfig config) {
-    final selectedProfile = controller.selectedProfile;
+  Widget _configPanel(BuildContext context, BenchmarkConfig config, bool wide) {
     final bucketOptions =
         controller.buckets.map((bucket) => bucket.name).toList();
     final isDurationMode = config.testMode == 'duration';
-    final isDesktopCompact =
-        AppTheme.isDesktopPlatform(Theme.of(context).platform);
-    final panelPadding = isDesktopCompact ? 10.0 : 14.0;
-
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      // Short windows clip this panel mid-field; fade the clipped edge and
-      // leave bottom room so the last field never sits flush on the border.
-      child: VerticalEdgeFade(
-          child: ListView(
-        padding: EdgeInsets.fromLTRB(
-            panelPadding, panelPadding, panelPadding, panelPadding + 12),
-        children: [
-          _sectionHeader(context, Icons.tune, 'Benchmark control'),
-          const SizedBox(height: 10),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Active endpoint profile'),
-            subtitle: Text(selectedProfile?.name ?? 'No profile selected'),
-            trailing: Text(controller.activeEngineId),
-          ),
-          const SizedBox(height: 14),
-          _presetSelector(context, config),
-          const SizedBox(height: 14),
-          Text('Workload', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 6),
-          AppSelectField<String>(
-            key: ValueKey('benchmark-workload-${config.workloadType}'),
-            value: config.workloadType,
-            decoration: _fieldDecoration(label: 'Workload'),
-            items: const [
-              AppSelectItem(value: 'mixed', label: 'Mixed (PUT/GET/DELETE)'),
-              AppSelectItem(value: 'write-heavy', label: 'Write-heavy'),
-              AppSelectItem(value: 'read-heavy', label: 'Read-heavy'),
-              AppSelectItem(value: 'delete', label: 'Delete'),
-              AppSelectItem(
-                  value: 'write-only', label: 'Write-only (PUT only)'),
-              AppSelectItem(value: 'read-only', label: 'Read-only (GET only)'),
-              AppSelectItem(value: 'custom', label: 'Custom mix (%)'),
-            ],
-            onChanged: (value) {
-              if (value != null) {
-                controller
-                    .updateBenchmarkDraft(config.copyWith(workloadType: value));
-              }
-            },
-          ),
-          if (config.workloadType == 'custom') ...[
-            const SizedBox(height: 8),
-            _customMixCard(context, config),
-          ],
-          const SizedBox(height: 8),
-          AppSelectField<String>(
-            value: config.deleteMode,
-            decoration: _fieldDecoration(label: 'Delete mode'),
-            items: const [
-              AppSelectItem(
-                value: 'single',
-                label: 'Single-object DELETE',
-              ),
-              AppSelectItem(
-                value: 'multi-object-post',
-                label: 'Multi-object delete (POST)',
-              ),
-            ],
-            onChanged: (value) {
-              if (value != null) {
-                controller.updateBenchmarkDraft(
-                  config.copyWith(deleteMode: value),
-                );
-              }
-            },
-          ),
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
+    const gap = SizedBox(height: 14);
+    Widget group(IconData icon, String name, List<Widget> children) =>
+        ExpansionTile(
+            key: PageStorageKey(name),
+            leading: Icon(icon),
+            title: Text(name),
+            tilePadding: EdgeInsets.zero,
+            childrenPadding: const EdgeInsets.only(top: 6, bottom: 12),
+            children: children);
+    final editor = Card(
+        child: VerticalEdgeFade(
+            child: ListView(
+                key: const PageStorageKey('benchmark-setup'),
+                padding: const EdgeInsets.all(16),
+                children: [
+          _sectionHeader(context, Icons.storage, 'Target'),
+          gap,
+          _adaptiveFieldPair(
+            context: context,
+            leading: AppSelectField<String>(
+              value: bucketOptions.contains(config.bucketName)
+                  ? config.bucketName
+                  : null,
+              decoration: _fieldDecoration(label: 'Bucket'),
+              items: bucketOptions
+                  .map(
+                    (bucketName) => AppSelectItem(
+                      value: bucketName,
+                      label: bucketName,
+                    ),
+                  )
+                  .toList(),
+              onChanged: bucketOptions.isEmpty
+                  ? null
+                  : (value) {
+                      if (value != null) {
+                        controller.updateBenchmarkDraft(
+                          config.copyWith(bucketName: value),
+                        );
+                      }
+                    },
             ),
-            child: Text(
-              config.deleteMode == 'multi-object-post'
-                  ? 'Delete phases issue S3 multi-object delete POST requests so each benchmark step can remove several keys at once.'
-                  : 'Delete phases issue one S3 DELETE request per object for direct per-key behavior.',
+            trailing: _textField(
+              fieldKey: 'prefix',
+              label: 'Prefix (optional)',
+              initialValue: config.prefix,
+              onChanged: (value) {
+                controller.updateBenchmarkDraft(config.copyWith(prefix: value));
+              },
             ),
-          ),
-          const SizedBox(height: 8),
-          AppSelectField<String>(
-            key: ValueKey('benchmark-test-mode-${config.testMode}'),
-            value: config.testMode,
-            decoration: _fieldDecoration(label: 'Run mode'),
-            items: const [
-              AppSelectItem(value: 'duration', label: 'Duration'),
-              AppSelectItem(
-                value: 'operation-count',
-                label: 'Operation count',
-              ),
-            ],
-            onChanged: (value) {
-              if (value != null) {
-                controller
-                    .updateBenchmarkDraft(config.copyWith(testMode: value));
-              }
-            },
-          ),
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(14),
-              color: Theme.of(context).colorScheme.surfaceContainerHighest,
-            ),
-            child: Text(
-              isDurationMode
-                  ? 'Active stop condition: duration. This run keeps processing operations until the duration expires.'
-                  : 'Active stop condition: operation count. This run stops when the configured number of operations has completed.',
-            ),
-          ),
-          const SizedBox(height: 8),
-          AppSelectField<String>(
-            value: bucketOptions.contains(config.bucketName)
-                ? config.bucketName
-                : null,
-            decoration: _fieldDecoration(label: 'Bucket'),
-            items: bucketOptions
-                .map(
-                  (bucketName) => AppSelectItem(
-                    value: bucketName,
-                    label: bucketName,
-                  ),
-                )
-                .toList(),
-            onChanged: bucketOptions.isEmpty
-                ? null
-                : (value) {
-                    if (value != null) {
-                      controller.updateBenchmarkDraft(
-                        config.copyWith(bucketName: value),
-                      );
-                    }
-                  },
           ),
           if (bucketOptions.isEmpty)
             const Padding(
@@ -584,33 +497,96 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                 'Refresh buckets in Browser first if you need a target bucket here.',
               ),
             ),
+          gap,
+          _sectionHeader(context, Icons.tune, 'Workload'),
           const SizedBox(height: 8),
-          _textField(
-            fieldKey: 'prefix',
-            label: 'Prefix',
-            initialValue: config.prefix,
-            onChanged: (value) {
-              controller.updateBenchmarkDraft(config.copyWith(prefix: value));
-            },
+          _presetSelector(context, config),
+          gap,
+          _adaptiveFieldPair(
+            context: context,
+            leading: AppSelectField<String>(
+              key: ValueKey('benchmark-workload-${config.workloadType}'),
+              value: config.workloadType,
+              decoration: _fieldDecoration(label: 'Operation mix'),
+              items: const [
+                AppSelectItem(value: 'mixed', label: 'Mixed (PUT/GET/DELETE)'),
+                AppSelectItem(value: 'write-heavy', label: 'Write-heavy'),
+                AppSelectItem(value: 'read-heavy', label: 'Read-heavy'),
+                AppSelectItem(value: 'delete', label: 'Delete'),
+                AppSelectItem(
+                    value: 'write-only', label: 'Write-only (PUT only)'),
+                AppSelectItem(
+                    value: 'read-only', label: 'Read-only (GET only)'),
+                AppSelectItem(value: 'custom', label: 'Custom mix (%)'),
+              ],
+              onChanged: (value) {
+                if (value != null) {
+                  controller.updateBenchmarkDraft(
+                      config.copyWith(workloadType: value));
+                }
+              },
+            ),
+            trailing: AppSelectField<String>(
+              value: config.deleteMode,
+              decoration: _fieldDecoration(label: 'Delete mode'),
+              items: const [
+                AppSelectItem(
+                  value: 'single',
+                  label: 'Single-object DELETE',
+                ),
+                AppSelectItem(
+                  value: 'multi-object-post',
+                  label: 'Multi-object delete (POST)',
+                ),
+              ],
+              onChanged: (value) {
+                if (value != null) {
+                  controller.updateBenchmarkDraft(
+                    config.copyWith(deleteMode: value),
+                  );
+                }
+              },
+            ),
           ),
-          const SizedBox(height: 8),
-          _textField(
-            fieldKey: 'objectSizes',
-            label: 'Sizes (bytes, comma-separated)',
-            initialValue: config.objectSizes.join(','),
-            onChanged: (value) {
-              final sizes = value
-                  .split(',')
-                  .map((item) => int.tryParse(item.trim()))
-                  .whereType<int>()
-                  .toList();
-              if (sizes.isNotEmpty) {
-                controller
-                    .updateBenchmarkDraft(config.copyWith(objectSizes: sizes));
-              }
-            },
-          ),
-          const SizedBox(height: 8),
+          if (config.workloadType == 'custom') ...[
+            const SizedBox(height: 8),
+            _customMixCard(context, config),
+          ],
+          gap,
+          _adaptiveFieldPair(
+              context: context,
+              leading: AppSelectField<String>(
+                key: ValueKey('benchmark-test-mode-${config.testMode}'),
+                value: config.testMode,
+                decoration: _fieldDecoration(label: 'Run mode'),
+                items: const [
+                  AppSelectItem(value: 'duration', label: 'Duration'),
+                  AppSelectItem(
+                    value: 'operation-count',
+                    label: 'Operation count',
+                  ),
+                ],
+                onChanged: (value) {
+                  if (value != null) {
+                    controller
+                        .updateBenchmarkDraft(config.copyWith(testMode: value));
+                  }
+                },
+              ),
+              trailing: isDurationMode
+                  ? _numberField(
+                      fieldKey: 'durationSeconds',
+                      label: 'Duration (s)',
+                      initialValue: config.durationSeconds,
+                      onChanged: (value) => controller.updateBenchmarkDraft(
+                          config.copyWith(durationSeconds: value)))
+                  : _numberField(
+                      fieldKey: 'operationCount',
+                      label: 'Operation count',
+                      initialValue: config.operationCount,
+                      onChanged: (value) => controller.updateBenchmarkDraft(
+                          config.copyWith(operationCount: value)))),
+          gap,
           _adaptiveFieldPair(
             context: context,
             leading: _numberField(
@@ -626,7 +602,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
             trailing: _numberField(
               fieldKey: 'datasetObjectCount',
               label: 'Object pool',
-              helperText: 'Working set size.',
               initialValue: config.objectCount,
               onChanged: (value) {
                 controller.updateBenchmarkDraft(
@@ -635,569 +610,598 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
               },
             ),
           ),
-          const SizedBox(height: 8),
-          _adaptiveFieldPair(
-            context: context,
-            leading: _numberField(
-              fieldKey: 'durationSeconds',
-              label: 'Duration (s)',
-              helperText: isDurationMode
-                  ? 'Active stop condition.'
-                  : 'Disabled in operation-count mode.',
-              enabled: isDurationMode,
-              initialValue: config.durationSeconds,
-              onChanged: (value) {
-                controller.updateBenchmarkDraft(
-                  config.copyWith(durationSeconds: value),
-                );
-              },
+          gap,
+          TextFormField(
+              key: const ValueKey('benchmark-field-objectSizes'),
+              controller: _controllerFor('objectSizes',
+                  config.objectSizes.map(formatBenchmarkSize).join(', ')),
+              focusNode: _focusNodeFor('objectSizes'),
+              decoration: const InputDecoration(
+                  labelText: 'Object sizes',
+                  helperText:
+                      'Separate sizes with commas. Use bytes, KiB, MiB or GiB.'),
+              autovalidateMode: AutovalidateMode.onUserInteraction,
+              validator: (text) => _parseSizes(text ?? '') == null
+                  ? 'Enter positive whole sizes, for example 64 KiB, 1 MiB.'
+                  : null,
+              onChanged: (text) {
+                final sizes = _parseSizes(text);
+                if (sizes != null) {
+                  controller.updateBenchmarkDraft(
+                      config.copyWith(objectSizes: sizes));
+                }
+              }),
+          gap,
+          group(Icons.speed, 'Connections, timeouts and retries', [
+            _adaptiveFieldPair(
+              context: context,
+              leading: _numberField(
+                fieldKey: 'connectTimeoutSeconds',
+                label: 'Connect timeout (s)',
+                initialValue: config.connectTimeoutSeconds,
+                onChanged: (value) {
+                  controller.updateBenchmarkDraft(
+                    config.copyWith(connectTimeoutSeconds: value),
+                  );
+                },
+              ),
+              trailing: _numberField(
+                fieldKey: 'readTimeoutSeconds',
+                label: 'Read timeout (s)',
+                initialValue: config.readTimeoutSeconds,
+                onChanged: (value) {
+                  controller.updateBenchmarkDraft(
+                    config.copyWith(readTimeoutSeconds: value),
+                  );
+                },
+              ),
             ),
-            trailing: _numberField(
-              fieldKey: 'operationCount',
-              label: 'Operation count',
-              helperText: isDurationMode
-                  ? 'Disabled in duration mode.'
-                  : 'Active stop condition.',
-              enabled: !isDurationMode,
-              initialValue: config.operationCount,
-              onChanged: (value) {
-                controller.updateBenchmarkDraft(
-                  config.copyWith(operationCount: value),
-                );
-              },
+            const SizedBox(height: 8),
+            _adaptiveFieldPair(
+              context: context,
+              leading: _numberField(
+                fieldKey: 'maxAttempts',
+                label: 'Max attempts',
+                initialValue: config.maxAttempts,
+                onChanged: (value) {
+                  controller.updateBenchmarkDraft(
+                      config.copyWith(maxAttempts: value));
+                },
+              ),
+              trailing: _numberField(
+                fieldKey: 'maxPoolConnections',
+                label: 'Pool',
+                initialValue: config.maxPoolConnections,
+                onChanged: (value) {
+                  controller.updateBenchmarkDraft(
+                    config.copyWith(maxPoolConnections: value),
+                  );
+                },
+              ),
             ),
-          ),
-          const Divider(height: 14),
-          Text(
-            'Debug and transport',
-            style: Theme.of(context).textTheme.titleMedium,
-          ),
-          const SizedBox(height: 6),
-          _adaptiveFieldPair(
-            context: context,
-            leading: _numberField(
-              fieldKey: 'connectTimeoutSeconds',
-              label: 'Connect timeout (s)',
-              initialValue: config.connectTimeoutSeconds,
-              onChanged: (value) {
-                controller.updateBenchmarkDraft(
-                  config.copyWith(connectTimeoutSeconds: value),
-                );
-              },
-            ),
-            trailing: _numberField(
-              fieldKey: 'readTimeoutSeconds',
-              label: 'Read timeout (s)',
-              initialValue: config.readTimeoutSeconds,
-              onChanged: (value) {
-                controller.updateBenchmarkDraft(
-                  config.copyWith(readTimeoutSeconds: value),
-                );
-              },
-            ),
-          ),
-          const SizedBox(height: 8),
-          _adaptiveFieldPair(
-            context: context,
-            leading: _numberField(
-              fieldKey: 'maxAttempts',
-              label: 'Max attempts',
-              initialValue: config.maxAttempts,
+          ]),
+          group(Icons.memory, 'Data generation and checksums', [
+            _numberField(
+              fieldKey: 'dataCacheMb',
+              label: 'Data cache (MB)',
+              initialValue: config.dataCacheMb,
               onChanged: (value) {
                 controller
-                    .updateBenchmarkDraft(config.copyWith(maxAttempts: value));
+                    .updateBenchmarkDraft(config.copyWith(dataCacheMb: value));
               },
             ),
-            trailing: _numberField(
-              fieldKey: 'maxPoolConnections',
-              label: 'Pool',
-              initialValue: config.maxPoolConnections,
+            _compactSwitchTile(
+              value: config.validateChecksum,
               onChanged: (value) {
                 controller.updateBenchmarkDraft(
-                  config.copyWith(maxPoolConnections: value),
+                  config.copyWith(validateChecksum: value),
                 );
               },
+              title: const Text('Validate checksums'),
             ),
-          ),
-          const SizedBox(height: 8),
-          _numberField(
-            fieldKey: 'dataCacheMb',
-            label: 'Data cache (MB)',
-            initialValue: config.dataCacheMb,
-            onChanged: (value) {
-              controller
-                  .updateBenchmarkDraft(config.copyWith(dataCacheMb: value));
-            },
-          ),
-          _compactSwitchTile(
-            value: config.validateChecksum,
-            onChanged: (value) {
-              controller.updateBenchmarkDraft(
-                config.copyWith(validateChecksum: value),
-              );
-            },
-            title: const Text('Validate checksums'),
-          ),
-          _compactSwitchTile(
-            value: config.randomData,
-            onChanged: (value) {
-              controller
-                  .updateBenchmarkDraft(config.copyWith(randomData: value));
-            },
-            title: const Text('Use random data'),
-          ),
-          _compactSwitchTile(
-            value: config.inMemoryData,
-            onChanged: (value) {
-              controller
-                  .updateBenchmarkDraft(config.copyWith(inMemoryData: value));
-            },
-            title: const Text('Generate in-memory test data'),
-          ),
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('Benchmark debug mode'),
-            subtitle: Text(
-              controller.settings.benchmarkDebugMode
-                  ? 'Enabled in Settings. Benchmark tracing will be written to the Event Log.'
-                  : 'Disabled in Settings. Enable it there when you need benchmark tracing.',
+            _compactSwitchTile(
+              value: config.randomData,
+              onChanged: (value) {
+                controller
+                    .updateBenchmarkDraft(config.copyWith(randomData: value));
+              },
+              title: const Text('Use random data'),
             ),
-          ),
-          const Padding(
-            padding: EdgeInsets.only(top: 2, bottom: 2),
-            child: Text(
-              'Tip: start from a preset — Throughput stress and IOPS stress are the ones that truly saturate a target. To push further, raise Threads and Pool first, turn off checksum validation, and keep reduced logging on.',
-              style: TextStyle(fontStyle: FontStyle.italic),
+            _compactSwitchTile(
+              value: config.inMemoryData,
+              onChanged: (value) {
+                controller
+                    .updateBenchmarkDraft(config.copyWith(inMemoryData: value));
+              },
+              title: const Text('Generate in-memory test data'),
             ),
-          ),
-          _compactSwitchTile(
-            value: config.reducedLogging,
-            onChanged: (value) {
-              controller.updateBenchmarkDraft(
-                config.copyWith(reducedLogging: value),
-              );
-            },
-            title: const Text('Less accurate logging (reduces overhead)'),
-            subtitle: const Text(
-              'Skips per-object success log lines. Timings and summaries still come from completed requests.',
-            ),
-          ),
-          const Divider(height: 14),
-          Text('Outputs', style: Theme.of(context).textTheme.titleMedium),
-          const SizedBox(height: 6),
-          _textField(
-            fieldKey: 'csvOutputPath',
-            label: 'CSV output',
-            initialValue: config.csvOutputPath,
-            onChanged: (value) {
-              controller
-                  .updateBenchmarkDraft(config.copyWith(csvOutputPath: value));
-            },
-          ),
-          const SizedBox(height: 8),
-          _textField(
-            fieldKey: 'jsonOutputPath',
-            label: 'JSON output',
-            initialValue: config.jsonOutputPath,
-            onChanged: (value) {
-              controller
-                  .updateBenchmarkDraft(config.copyWith(jsonOutputPath: value));
-            },
-          ),
-          const SizedBox(height: 8),
-          _textField(
-            fieldKey: 'logFilePath',
-            label: 'Log output',
-            initialValue: config.logFilePath,
-            onChanged: (value) {
-              controller
-                  .updateBenchmarkDraft(config.copyWith(logFilePath: value));
-            },
-          ),
-        ],
-      )),
-    );
-  }
-
-  Widget _runPanel(BuildContext context, BenchmarkRun? run) {
-    final operations = controller.benchmarkOperationsForRun(run);
-    final isDesktopCompact =
-        AppTheme.isDesktopPlatform(Theme.of(context).platform);
-    final theme = Theme.of(context);
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final logHeight =
-              (constraints.maxHeight * 0.30).clamp(140.0, 220.0).toDouble();
-          return Padding(
-            padding: EdgeInsets.all(isDesktopCompact ? 12.0 : 16.0),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: _sectionHeader(
-                        context,
-                        Icons.monitor_heart_outlined,
-                        'Active run',
-                      ),
-                    ),
-                    if (run != null) _statusChip(context, run.status),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                if (run == null)
-                  Expanded(
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.speed_outlined,
-                            size: 40,
-                            color: theme.colorScheme.onSurfaceVariant
-                                .withValues(alpha: 0.6),
-                          ),
-                          const SizedBox(height: 12),
-                          const Text('No benchmark is running.'),
-                          const SizedBox(height: 4),
-                          Text(
-                            'Configure a workload and press Start benchmark.',
-                            style: theme.textTheme.bodySmall,
-                            textAlign: TextAlign.center,
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                else if (run.status == 'starting')
-                  Expanded(
-                    child: Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox(
-                            width: 28,
-                            height: 28,
-                            child: CircularProgressIndicator(strokeWidth: 2.4),
-                          ),
-                          const SizedBox(height: 14),
-                          Text(
-                            'Starting benchmark…',
-                            style: theme.textTheme.titleMedium,
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            'Contacting ${controller.activeEngineId} engine',
-                            style: theme.textTheme.bodySmall,
-                          ),
-                        ],
-                      ),
-                    ),
-                  )
-                else
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: SingleChildScrollView(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                _runIdentityCard(context, run),
-                                const SizedBox(height: 12),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(999),
-                                  child: LinearProgressIndicator(
-                                    value: controller.benchmarkProgress,
-                                    minHeight: 8,
-                                  ),
-                                ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  run.config.testMode == 'operation-count'
-                                      ? '${(controller.benchmarkProgress * 100).toStringAsFixed(0)}% of ${run.config.operationCount} operations'
-                                      : '${_activeBenchmarkSeconds(run).toStringAsFixed(0)}s of ${run.config.durationSeconds}s',
-                                  style: theme.textTheme.labelMedium,
-                                ),
-                                const SizedBox(height: 12),
-                                _runStatGrid(context, run),
-                                const SizedBox(height: 14),
-                                Text('Current activity',
-                                    style: theme.textTheme.titleMedium),
-                                const SizedBox(height: 6),
-                                Text(controller.benchmarkActivityForRun(run)),
-                                const SizedBox(height: 8),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: operations.entries
-                                      .map(
-                                        (entry) => Chip(
-                                          visualDensity: VisualDensity.compact,
-                                          label: Text(
-                                              '${entry.key} ${entry.value}'),
-                                        ),
-                                      )
-                                      .toList(),
-                                ),
-                                const SizedBox(height: 14),
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text('Output files',
-                                          style: theme.textTheme.titleMedium),
-                                    ),
-                                    Tooltip(
-                                      message: 'Open this run’s results folder',
-                                      child: IconButton(
-                                        onPressed: () => controller.openPath(
-                                          _parentDirectory(
-                                              run.config.csvOutputPath),
-                                        ),
-                                        icon: const Icon(
-                                            Icons.folder_open_outlined),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  'Each run writes into its own folder named after the run ID.',
-                                  style: theme.textTheme.bodySmall,
-                                ),
-                                const SizedBox(height: 8),
-                                ..._outputFileEntries(run).map(
-                                  (entry) => _outputFileTile(
-                                      context, entry.key, entry.value),
-                                ),
-                                const SizedBox(height: 12),
-                                Wrap(
-                                  spacing: 8,
-                                  runSpacing: 8,
-                                  children: [
-                                    OutlinedButton.icon(
-                                      onPressed: () =>
-                                          controller.exportBenchmarkResults(
-                                        'csv',
-                                        run: run,
-                                      ),
-                                      icon: const Icon(
-                                          Icons.table_chart_outlined),
-                                      label: const Text('Export CSV'),
-                                    ),
-                                    OutlinedButton.icon(
-                                      onPressed: () =>
-                                          controller.exportBenchmarkResults(
-                                        'json',
-                                        run: run,
-                                      ),
-                                      icon: const Icon(Icons.data_object),
-                                      label: const Text('Export JSON'),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 12),
-                        Text('Live log', style: theme.textTheme.titleMedium),
-                        const SizedBox(height: 8),
-                        SizedBox(
-                          height: logHeight,
-                          child: _liveLogView(context, run),
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  /// Compact identity strip for the active run: ID, bucket, and engine.
-  Widget _runIdentityCard(BuildContext context, BenchmarkRun run) {
-    final theme = Theme.of(context);
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        color: theme.colorScheme.surfaceContainerHighest,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(
-                Icons.tag,
-                size: 15,
-                color: theme.colorScheme.onSurfaceVariant,
+          ]),
+          group(Icons.description_outlined, 'Logging and output files', [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Benchmark debug mode'),
+              subtitle: Text(
+                controller.settings.benchmarkDebugMode
+                    ? 'Enabled in Settings. Benchmark tracing will be written to the Event Log.'
+                    : 'Disabled in Settings. Enable it there when you need benchmark tracing.',
               ),
-              const SizedBox(width: 6),
-              Expanded(
-                child: Text(
-                  run.id,
-                  style: theme.textTheme.labelLarge,
-                  overflow: TextOverflow.ellipsis,
-                ),
+            ),
+            _compactSwitchTile(
+              value: config.reducedLogging,
+              onChanged: (value) {
+                controller.updateBenchmarkDraft(
+                  config.copyWith(reducedLogging: value),
+                );
+              },
+              title: const Text('Reduce per-object logging'),
+              subtitle: const Text(
+                'Skips per-object success log lines. Timings and summaries still come from completed requests.',
               ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Text(
-            '${run.config.bucketName.isEmpty ? 'No bucket set' : run.config.bucketName} · ${run.config.engineId.isEmpty ? controller.activeEngineId : run.config.engineId} engine',
-            style: theme.textTheme.bodySmall,
-            overflow: TextOverflow.ellipsis,
-          ),
-        ],
-      ),
-    );
+            ),
+            gap,
+            _textField(
+              fieldKey: 'csvOutputPath',
+              label: 'CSV output',
+              initialValue: config.csvOutputPath,
+              onChanged: (value) {
+                controller.updateBenchmarkDraft(
+                    config.copyWith(csvOutputPath: value));
+              },
+            ),
+            const SizedBox(height: 8),
+            _textField(
+              fieldKey: 'jsonOutputPath',
+              label: 'JSON output',
+              initialValue: config.jsonOutputPath,
+              onChanged: (value) {
+                controller.updateBenchmarkDraft(
+                    config.copyWith(jsonOutputPath: value));
+              },
+            ),
+            const SizedBox(height: 8),
+            _textField(
+              fieldKey: 'logFilePath',
+              label: 'Log output',
+              initialValue: config.logFilePath,
+              onChanged: (value) {
+                controller
+                    .updateBenchmarkDraft(config.copyWith(logFilePath: value));
+              },
+            ),
+          ]),
+          if (!wide) ...[gap, _configSummary(context, config)]
+        ])));
+    if (!wide) return editor;
+    return Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Expanded(flex: 7, child: editor),
+      const SizedBox(width: 10),
+      Expanded(
+          flex: 4,
+          child: Card(
+              child: ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [_configSummary(context, config)])))
+    ]);
   }
 
-  /// Two-column grid of live counters for the active run.
-  Widget _runStatGrid(BuildContext context, BenchmarkRun run) {
-    final tiles = <Widget>[
-      _runStatTile(
-        context,
-        icon: Icons.stacked_line_chart,
-        label: 'Processed',
-        value: '${run.processedCount}',
-        caption: 'operations',
-      ),
-      _runStatTile(
-        context,
-        icon: Icons.timer_outlined,
-        label: 'Latency',
-        value: run.averageLatencyMs.toStringAsFixed(1),
-        caption: 'ms average',
-      ),
-      _runStatTile(
-        context,
-        icon: Icons.speed_outlined,
-        label: 'Throughput',
-        value: run.throughputOpsPerSecond.toStringAsFixed(0),
-        caption: 'ops/s',
-        tooltip:
-            'Measured from completed operations over active elapsed time. This is the benchmark’s truth source for live throughput.',
-      ),
-      _runStatTile(
-        context,
-        icon: Icons.sync_alt,
-        label: run.resultSummary == null
-            ? 'Estimated data rate'
-            : 'Measured bandwidth',
-        value: run.resultSummary == null
-            ? controller.estimatedMibsForRun(run).toStringAsFixed(2)
-            : formatMeasuredMetric(
-                run.resultSummary!.detailMetrics['averageBytesPerSecond'] is num
-                    ? (run.resultSummary!.detailMetrics['averageBytesPerSecond']
-                                as num)
-                            .toDouble() /
-                        1048576
-                    : null,
-                decimals: 2),
-        caption: 'MiB/s',
-        tooltip: run.resultSummary == null
-            ? 'Estimate from ops/s × configured average size; the operation mix can change this.'
-            : 'Measured transferred bytes over active elapsed time, supplied by the engine.',
-      ),
-    ];
+  bool _hasInvalidObjectSizes(TextEditingController sizes) {
+    if (_parseSizes(sizes.text) != null) return false;
+    _focusNodeFor('objectSizes').requestFocus();
+    return true;
+  }
+
+  List<int>? _parseSizes(String text) {
+    final sizes = <int>[];
+    for (final token in text.split(',')) {
+      final match = RegExp(r'^(\d+)\s*(b|kib|mib|gib)?$')
+          .firstMatch(token.trim().toLowerCase());
+      if (match == null) return null;
+      final n = int.tryParse(match[1]!);
+      final multiplier = switch (match[2]) {
+        'kib' => 1 << 10,
+        'mib' => 1 << 20,
+        'gib' => 1 << 30,
+        _ => 1
+      };
+      if (n == null || n <= 0 || n > 0x7fffffffffffffff ~/ multiplier) {
+        return null;
+      }
+      sizes.add(n * multiplier);
+    }
+    return sizes;
+  }
+
+  Widget _pair(BuildContext context, String label, String value) => Padding(
+      padding: const EdgeInsets.symmetric(vertical: 7),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Expanded(
+            child: Text(label,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: Theme.of(context).colorScheme.onSurfaceVariant))),
+        const SizedBox(width: 8),
+        Flexible(
+            child: Text(value,
+                textAlign: TextAlign.end,
+                style: Theme.of(context).textTheme.labelLarge))
+      ]));
+
+  Widget _configSummary(BuildContext context, BenchmarkConfig config) {
+    final theme = Theme.of(context);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      _sectionHeader(context, Icons.fact_check_outlined, 'Run summary'),
+      const SizedBox(height: 14),
+      Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(12)),
+          child:
+              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(
+                config.bucketName.isEmpty
+                    ? 'Select a bucket'
+                    : config.bucketName,
+                style: theme.textTheme.titleLarge),
+            const SizedBox(height: 6),
+            Text(
+                '${controller.selectedProfile?.name ?? "No profile selected"}  ·  ${config.engineId}'),
+            const SizedBox(height: 10),
+            Text(config.prefix.isEmpty
+                ? 'New folder for each run'
+                : 'Prefix  ${config.prefix}')
+          ])),
+      const SizedBox(height: 10),
+      _pair(
+          context,
+          'Stop after',
+          config.testMode == 'duration'
+              ? '${config.durationSeconds} seconds'
+              : '${config.operationCount} operations'),
+      _pair(context, 'Workers', '${config.concurrentThreads} threads'),
+      _pair(context, 'Object pool', '${config.objectCount}'),
+      _pair(context, 'Object sizes',
+          config.objectSizes.map(formatBenchmarkSize).join(', ')),
+      _pair(context, 'Data', config.randomData ? 'Random' : 'Fixed'),
+      _pair(
+          context,
+          'Checksum validation',
+          config.validateChecksum
+              ? config.checksumAlgorithm.toUpperCase()
+              : 'Off'),
+      const Divider(height: 24),
+      _sectionHeader(context, Icons.info_outline, 'Before you start'),
+      const SizedBox(height: 8),
+      const Text(
+          'A run can write, read and delete test objects. Some objects may remain in the bucket.'),
+      const SizedBox(height: 8),
+      const Text(
+          'Requests and storage may incur charges. Use an operation count to limit the workload.'),
+      const SizedBox(height: 16),
+      _runControls(context, stretch: true)
+    ]);
+  }
+
+  String _unit(Object? value, String unit) =>
+      value is num && value.isFinite ? '${value.toStringAsFixed(1)}$unit' : '—';
+
+  Widget _exports(BenchmarkRun run) =>
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        for (final (format, icon) in [
+          ('csv', Icons.table_chart_outlined),
+          ('json', Icons.data_object)
+        ])
+          OutlinedButton.icon(
+              onPressed: () =>
+                  controller.exportBenchmarkResults(format, run: run),
+              icon: Icon(icon, size: 17),
+              label: Text('Export ${format.toUpperCase()}')),
+      ]);
+
+  Widget _identity(BuildContext context, BenchmarkRun run, Widget actions) {
+    final config = run.config;
+    final theme = Theme.of(context);
+    final target =
+        Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Wrap(
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          runSpacing: 4,
+          children: [
+            Text(config.bucketName.isEmpty ? run.id : config.bucketName,
+                style: theme.textTheme.titleLarge),
+            _statusChip(context, run.status)
+          ]),
+      const SizedBox(height: 4),
+      Text(
+          [
+            controller.profiles
+                    .where((p) => p.id == config.profileId)
+                    .firstOrNull
+                    ?.name ??
+                config.profileId,
+            config.engineId,
+            config.workloadType,
+            '${config.concurrentThreads} workers',
+            if (config.bucketName.isNotEmpty) run.id
+          ].join('  ·  '),
+          style: theme.textTheme.bodySmall),
+    ]);
     return LayoutBuilder(
-      builder: (context, constraints) {
-        final columns = constraints.maxWidth >= 320 ? 2 : 1;
-        final tileWidth =
-            (constraints.maxWidth - ((columns - 1) * 8)) / columns;
-        return Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: tiles
-              .map((tile) => SizedBox(width: tileWidth, child: tile))
-              .toList(),
-        );
-      },
-    );
+        builder: (context, c) => c.maxWidth < 900 ||
+                MediaQuery.textScalerOf(context).scale(14) > 17
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [target, const SizedBox(height: 8), actions])
+            : Row(children: [
+                Expanded(child: target),
+                const SizedBox(width: 8),
+                Flexible(
+                    child:
+                        Align(alignment: Alignment.centerRight, child: actions))
+              ]));
   }
 
-  Widget _runStatTile(
-    BuildContext context, {
-    required IconData icon,
-    required String label,
-    required String value,
-    required String caption,
-    String? tooltip,
-  }) {
-    final theme = Theme.of(context);
-    final tile = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: theme.colorScheme.outlineVariant.withValues(alpha: 0.8),
+  Widget _surface(Widget child) =>
+      Card(child: Padding(padding: const EdgeInsets.all(14), child: child));
+
+  Widget _dashboard(BuildContext context, BenchmarkRun? run,
+      {required bool live}) {
+    if (run == null) {
+      return Center(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(live ? Icons.speed : Icons.query_stats, size: 36),
+        const SizedBox(height: 12),
+        Text(live ? 'No benchmark is running.' : 'No benchmark results yet.'),
+        TextButton(
+            onPressed: () =>
+                setState(() => _section = _BenchmarkSection.configure),
+            child: const Text('Configure a benchmark'))
+      ]));
+    }
+    final summary = run.resultSummary;
+    final finished =
+        const {'completed', 'stopped', 'failed'}.contains(run.status);
+    final details = summary?.detailMetrics;
+    final measured = details?['averageBytesPerSecond'];
+    final elapsed = _activeBenchmarkSeconds(run).round();
+    final actions = live && !finished
+        ? _runControls(context)
+        : Wrap(spacing: 8, runSpacing: 8, children: [
+            _exports(run),
+            if (live)
+              FilledButton.icon(
+                  onPressed: () {
+                    controller.selectBenchmarkRun(run.id);
+                    setState(() => _section = _BenchmarkSection.results);
+                  },
+                  icon: const Icon(Icons.query_stats),
+                  label: const Text('View results'))
+            else
+              FilledButton.icon(
+                  onPressed:
+                      summary == null ? null : () => _openResultsWorkspace(run),
+                  icon: const Icon(Icons.open_in_full, size: 16),
+                  label: const Text('Open detailed view'))
+          ]);
+    final metrics = [
+      (live ? 'Processed' : 'Operations', '${run.processedCount}'),
+      (
+        'Avg throughput',
+        run.processedCount == 0
+            ? '—'
+            : _unit(run.throughputOpsPerSecond, ' ops/s')
+      ),
+      if (measured == null && live)
+        (
+          'Estimated bandwidth',
+          _unit(controller.estimatedMibsForRun(run), ' MiB/s')
+        )
+      else
+        ('Average bandwidth · measured', _formatBytesPerSecond(measured)),
+      if (live) ...[
+        (
+          'Avg latency',
+          run.processedCount == 0 ? '—' : _unit(run.averageLatencyMs, ' ms')
         ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 30,
-            height: 30,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(9),
-              color: theme.colorScheme.primaryContainer.withValues(alpha: 0.55),
-            ),
-            child: Icon(
-              icon,
-              size: 16,
-              color: theme.colorScheme.primary,
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(label, style: theme.textTheme.labelMedium),
-                const SizedBox(height: 1),
-                Text.rich(
-                  TextSpan(
-                    text: value,
-                    style: theme.textTheme.titleMedium,
-                    children: [
-                      TextSpan(
-                        text: ' $caption',
-                        style: theme.textTheme.labelMedium,
-                      ),
-                    ],
-                  ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ],
-            ),
-          ),
-          if (tooltip != null)
-            Tooltip(
-              message: tooltip,
-              preferBelow: false,
-              constraints: const BoxConstraints(maxWidth: 280),
-              child: Icon(
-                Icons.info_outline,
-                size: 14,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-            ),
+        ('Retries', formatMeasuredCount(details?['retryCount']))
+      ] else
+        for (final p in ['p95', 'p99'])
+          (
+            '${p.toUpperCase()} latency',
+            _unit(summary?.latencyPercentilesMs[p], ' ms')
+          )
+    ];
+    return ListView(key: PageStorageKey((run.id, live)), children: [
+      _surface(
+          Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        _identity(context, run, actions),
+        if (live) ...[
+          const SizedBox(height: 12),
+          LinearProgressIndicator(
+              value: (run.config.testMode == 'duration'
+                      ? elapsed / math.max(1, run.config.durationSeconds)
+                      : run.processedCount /
+                          math.max(1, run.config.operationCount))
+                  .clamp(0, 1)
+                  .toDouble(),
+              minHeight: 7,
+              borderRadius: BorderRadius.circular(8)),
+          const SizedBox(height: 6),
+          Wrap(alignment: WrapAlignment.spaceBetween, spacing: 10, children: [
+            Text(run.config.testMode == 'operation-count'
+                ? '${run.processedCount} of ${run.config.operationCount} operations'
+                : '${elapsed}s of ${run.config.durationSeconds}s'),
+            if (!finished && run.config.testMode == 'duration')
+              Text('${run.config.durationSeconds - elapsed}s remaining')
+          ])
         ],
-      ),
-    );
-    return tile;
+      ])),
+      const SizedBox(height: 8),
+      _surface(LayoutBuilder(builder: (context, c) {
+        final scale = MediaQuery.textScalerOf(context).scale(14) / 14;
+        final n = (c.maxWidth / (200 * scale)).floor().clamp(1, metrics.length);
+        return Wrap(runSpacing: 12, children: [
+          for (final (key, value) in metrics)
+            SizedBox(
+                width: c.maxWidth / n,
+                child: Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(key,
+                              style: Theme.of(context).textTheme.bodySmall),
+                          const SizedBox(height: 4),
+                          Text(value,
+                              style: Theme.of(context).textTheme.titleLarge)
+                        ])))
+        ]);
+      })),
+      const SizedBox(height: 8),
+      if (summary != null) ...[
+        LayoutBuilder(builder: (context, c) {
+          final chart = _surface(_overviewChart(context, summary));
+          final info = _surface(live
+              ? _activity(context, summary)
+              : Column(children: [
+                  _sectionHeader(
+                      context, Icons.fact_check_outlined, 'Run summary'),
+                  _pair(context, 'Peak throughput',
+                      _unit(details?['peakOpsPerSecond'], ' ops/s')),
+                  _pair(context, 'Median latency',
+                      _unit(summary.latencyPercentilesMs['p50'], ' ms')),
+                  _pair(
+                      context,
+                      'Checksums passed',
+                      formatMeasuredCount(
+                          summary.checksumStats['validated_success'] ??
+                              details?['checksumValidated'])),
+                  if ((summary.checksumStats['validated_failure'] ?? 0) > 0)
+                    _pair(context, 'Checksum failures',
+                        '${summary.checksumStats['validated_failure']}'),
+                  _pair(context, 'Retries',
+                      formatMeasuredCount(details?['retryCount'])),
+                  _pair(context, 'Errors',
+                      formatMeasuredCount(details?['errorCount'])),
+                ]));
+          return c.maxWidth >= 940 &&
+                  MediaQuery.textScalerOf(context).scale(14) < 18
+              ? Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  Expanded(flex: 7, child: chart),
+                  const SizedBox(width: 8),
+                  Expanded(flex: 3, child: info)
+                ])
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [chart, const SizedBox(height: 8), info]);
+        }),
+        const SizedBox(height: 8),
+        if (!live)
+          _surface(summary.operationDetails.isEmpty
+              ? _activity(context, summary)
+              : _operationDetailSection(context, summary)),
+      ] else
+        _surface(Text(finished
+            ? 'This run did not return a summary.'
+            : 'Waiting for the first sample…')),
+      const SizedBox(height: 8),
+      if (live)
+        _surface(Column(children: [
+          _sectionHeader(context, Icons.terminal, 'Live log'),
+          const SizedBox(height: 8),
+          SizedBox(height: 138, child: _liveLogView(context, run))
+        ]))
+      else
+        ExpansionTile(title: const Text('Run log'), children: [
+          SizedBox(height: 200, child: _liveLogView(context, run))
+        ]),
+      if (live || summary == null)
+        ExpansionTile(title: const Text('Output files'), children: [
+          for (final entry in _outputFileEntries(run))
+            _outputFileTile(context, entry.key, entry.value),
+          if (!finished && live) _exports(run)
+        ]),
+    ]);
+  }
+
+  Widget _activity(BuildContext context, BenchmarkResultSummary summary) {
+    final counts = summary.operationsByType;
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      _sectionHeader(context, Icons.pie_chart_outline, 'Operation mix'),
+      const SizedBox(height: 14),
+      if (counts.isEmpty)
+        const Text('No operation counts yet.')
+      else ...[
+        ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: Row(children: [
+              for (final e in counts.entries)
+                if (e.value > 0)
+                  Expanded(
+                      flex: e.value,
+                      child: Container(height: 10, color: _seriesColor(e.key)))
+            ])),
+        const SizedBox(height: 8),
+        for (final e in counts.entries)
+          _pair(context, e.key,
+              '${e.value}${summary.totalOperations > 0 ? "   ${(100 * e.value / summary.totalOperations).toStringAsFixed(1)}%" : ""}'),
+      ],
+      if (summary.checksumStats['validated_success'] != null)
+        _pair(context, 'Checksums passed',
+            '${summary.checksumStats['validated_success']}'),
+      if ((summary.checksumStats['validated_failure'] ?? 0) > 0)
+        _pair(context, 'Checksum failures',
+            '${summary.checksumStats['validated_failure']}'),
+    ]);
+  }
+
+  Widget _overviewChart(BuildContext context, BenchmarkResultSummary summary) {
+    final theme = Theme.of(context);
+    final split = _hasBreakdown(summary);
+    final hasTotal =
+        summary.throughputSeries.any((p) => p['opsPerSecond'] is num);
+    final byOp = split && (_byOperation || !hasTotal);
+    final series =
+        byOp ? _operationSeries(summary, all: true) : _combinedSeries(summary);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text('Throughput · ops/s', style: theme.textTheme.titleMedium),
+            if (split && hasTotal)
+              Wrap(spacing: 6, children: [
+                for (final op in [false, true])
+                  ChoiceChip(
+                      label: Text(op ? 'By operation' : 'Combined'),
+                      selected: op == byOp,
+                      onSelected: (_) => setState(() => _byOperation = op))
+              ])
+          ]),
+      if (byOp)
+        Wrap(spacing: 14, children: [
+          for (final s in series)
+            Text(s.id,
+                style: theme.textTheme.labelLarge?.copyWith(color: s.color))
+        ]),
+      const SizedBox(height: 8),
+      SizedBox(
+          height: 164,
+          child: series.every((s) => s.points.isEmpty)
+              ? const Center(child: Text('No throughput samples yet.'))
+              : RepaintBoundary(
+                  child: CustomPaint(
+                      painter: _LineChartPainter(
+                          series: series,
+                          textColor: theme.colorScheme.onSurface,
+                          gridColor: theme.colorScheme.outlineVariant,
+                          area: !byOp,
+                          suffix: ' ops/s',
+                          smooth:
+                              controller.settings.benchmarkChartSmoothing)))),
+    ]);
   }
 
   /// Terminal-styled live log that sticks to the newest entries.
@@ -1234,17 +1238,14 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                 ),
               ),
             )
-          : ListView(
+          : ListView.builder(
               reverse: true,
-              children: run.liveLog.reversed
-                  .map(
-                    (entry) => Padding(
-                      padding: const EdgeInsets.only(bottom: 4),
-                      child: Text(entry, style: logStyle),
-                    ),
-                  )
-                  .toList(),
-            ),
+              primary: false,
+              itemCount: run.liveLog.length,
+              itemBuilder: (_, i) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Text(run.liveLog[run.liveLog.length - 1 - i],
+                      style: logStyle))),
     );
   }
 
@@ -1282,95 +1283,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  Widget _historyPanel(BuildContext context, List<BenchmarkRun> history) {
-    final selectedRun = controller.selectedBenchmarkRun;
-    final activeRun = controller.benchmarkRun;
-    final isDesktopCompact =
-        AppTheme.isDesktopPlatform(Theme.of(context).platform);
-    return Card(
-      clipBehavior: Clip.antiAlias,
-      child: Padding(
-        padding: EdgeInsets.all(isDesktopCompact ? 12.0 : 16.0),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _sectionHeader(context, Icons.history, 'Benchmark history'),
-            const SizedBox(height: 8),
-            Expanded(
-              child: history.isEmpty
-                  ? Center(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.hourglass_empty,
-                            size: 32,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant
-                                .withValues(alpha: 0.6),
-                          ),
-                          const SizedBox(height: 10),
-                          const Text('No benchmark runs recorded yet.'),
-                        ],
-                      ),
-                    )
-                  : ListView.separated(
-                      itemCount: history.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1),
-                      itemBuilder: (context, index) {
-                        final item = history[index];
-                        final isActive = activeRun?.id == item.id;
-                        final subtitleParts = [
-                          item.config.workloadType,
-                          item.config.engineId,
-                          item.config.bucketName,
-                        ];
-                        String subtitleText = subtitleParts
-                            .where((s) => s.isNotEmpty)
-                            .join(' - ');
-                        if (isActive && item.status == 'running') {
-                          final elapsed =
-                              DateTime.now().difference(item.startedAt);
-                          final minutes = elapsed.inMinutes;
-                          final seconds = elapsed.inSeconds % 60;
-                          subtitleText += ' - ${minutes}m ${seconds}s elapsed';
-                        }
-                        final textTheme = Theme.of(context).textTheme;
-                        return ListTile(
-                          dense: true,
-                          contentPadding: EdgeInsets.zero,
-                          selected: selectedRun?.id == item.id,
-                          title: Text(
-                            item.id,
-                            style: textTheme.bodySmall,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          subtitle: Text(
-                            subtitleText,
-                            style: textTheme.bodySmall?.copyWith(
-                              color: Theme.of(context)
-                                  .colorScheme
-                                  .onSurfaceVariant,
-                            ),
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          trailing: _statusChip(context, item.status),
-                          onTap: () {
-                            controller.selectBenchmarkRun(item.id);
-                            setState(
-                                () => _section = _BenchmarkSection.results);
-                          },
-                        );
-                      },
-                    ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _statusChip(BuildContext context, String status) {
     final scheme = Theme.of(context).colorScheme;
     // Light shades keep the label readable on dark surfaces; darker shades
@@ -1382,7 +1294,8 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
       'running' => (tone(Colors.green), Icons.play_circle_filled),
       'paused' => (tone(Colors.orange), Icons.pause_circle_filled),
       'stopped' => (scheme.error, Icons.stop_circle),
-      'completed' => (tone(Colors.blue), Icons.check_circle),
+      'completed' => (tone(Colors.green), Icons.check_circle),
+      'failed' => (scheme.error, Icons.error_outline),
       _ => (scheme.onSurfaceVariant, Icons.circle_outlined),
     };
     final labelStyle = Theme.of(context).textTheme.labelSmall?.copyWith(
@@ -1400,144 +1313,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  Widget _resultsPanel(BuildContext context, BenchmarkRun? run) {
-    final summary = controller.benchmarkSummaryForRun(run);
-    if (summary != null) _syncOperationFilter(_availableOperations(summary));
-    return Card(
-        clipBehavior: Clip.antiAlias,
-        child: ListView(
-            key: const PageStorageKey('benchmark-results-scroll'),
-            padding: const EdgeInsets.all(16),
-            children: [
-              _sectionHeader(context, Icons.query_stats, 'Results preview'),
-              const SizedBox(height: 8),
-              if (run != null)
-                Text('Viewing ${run.id}',
-                    style: Theme.of(context).textTheme.bodySmall),
-              const SizedBox(height: 12),
-              Wrap(spacing: 8, runSpacing: 8, children: [
-                if (run != null) ...[
-                  OutlinedButton.icon(
-                      onPressed: () =>
-                          controller.exportBenchmarkResults('csv', run: run),
-                      icon: const Icon(Icons.table_chart_outlined),
-                      label: const Text('Export selected CSV')),
-                  OutlinedButton.icon(
-                      onPressed: () =>
-                          controller.exportBenchmarkResults('json', run: run),
-                      icon: const Icon(Icons.data_object),
-                      label: const Text('Export selected JSON')),
-                ],
-                FilledButton.tonalIcon(
-                    onPressed: summary == null
-                        ? null
-                        : () => _openResultsWorkspace(run),
-                    icon: const Icon(Icons.open_in_full, size: 16),
-                    label: const Text('Open detailed view')),
-              ]),
-              const SizedBox(height: 16),
-              if (summary == null)
-                const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 40),
-                    child: Text(
-                        'Results will populate here as the benchmark writes summary data.'))
-              else ...[
-                _metricCards(context, summary),
-                const SizedBox(height: 16),
-                _summaryListTile(
-                    context,
-                    'Average bandwidth · measured',
-                    _formatBytesPerSecond(
-                        summary.detailMetrics['averageBytesPerSecond'])),
-                _timeSeriesSection(context,
-                    title: 'Throughput over time',
-                    subtitle:
-                        'Filter by operation or view the combined series.',
-                    series: _throughputSeries(summary),
-                    chartHeight: 260,
-                    style: _throughputStyle),
-                const SizedBox(height: 16),
-                _summaryListTile(
-                    context,
-                    'Operation mix',
-                    summary.operationsByType.entries
-                        .map((e) => '${e.key} ${e.value}')
-                        .join(' · ')),
-                _summaryListTile(
-                    context,
-                    'Latency percentiles',
-                    _sortedPercentiles(summary)
-                        .map((e) =>
-                            '${e.key.toUpperCase()} ${e.value.toStringAsFixed(1)} ms')
-                        .join(' · ')),
-              ],
-            ]));
-  }
-
-  Widget _summaryListTile(BuildContext context, String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(label, style: Theme.of(context).textTheme.labelLarge),
-          const SizedBox(height: 4),
-          Text(
-            value.isEmpty ? '-' : value,
-            style: Theme.of(context).textTheme.bodyMedium,
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _metricCards(BuildContext context, BenchmarkResultSummary summary) {
-    final totalOps = summary.totalOperations;
-    final medianLatency = summary.latencyPercentilesMs['p50'];
-    final peakThroughput = summary.throughputSeries.fold<double>(
-      0,
-      (current, point) {
-        final value = (point['opsPerSecond'] as num?)?.toDouble() ?? 0;
-        return value > current ? value : current;
-      },
-    );
-
-    return Wrap(
-      spacing: 12,
-      runSpacing: 12,
-      children: [
-        _metricCard(
-          context,
-          'Operations',
-          '$totalOps total',
-          icon: Icons.stacked_line_chart,
-        ),
-        _metricCard(
-          context,
-          'Median latency (P50)',
-          medianLatency == null
-              ? 'Unavailable'
-              : '${medianLatency.toStringAsFixed(1)} ms',
-          icon: Icons.timer_outlined,
-        ),
-        _metricCard(
-          context,
-          'Peak throughput',
-          summary.throughputSeries.any((p) => p['opsPerSecond'] is num)
-              ? '${peakThroughput.toStringAsFixed(0)} ops/s'
-              : 'Unavailable',
-          icon: Icons.speed_outlined,
-        ),
-        _metricCard(
-          context,
-          'Operation types',
-          '${_availableOperations(summary).length} tracked',
-          icon: Icons.category_outlined,
-        ),
-      ],
-    );
-  }
-
   Widget _metricCard(
     BuildContext context,
     String title,
@@ -1546,7 +1321,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
   }) {
     final theme = Theme.of(context);
     return Container(
-      width: 196,
+      width: 180,
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(12),
@@ -1576,8 +1351,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                 Text(
                   value,
                   style: theme.textTheme.titleMedium,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                 ),
               ],
             ),
@@ -1593,6 +1366,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     BoxConstraints constraints,
   ) {
     return switch (_previewSection) {
+      _BenchmarkPreviewSection.metrics ||
+      _BenchmarkPreviewSection.files =>
+        throw StateError('Expected chart'),
       _BenchmarkPreviewSection.latency =>
         _latencyPreview(context, summary, constraints.maxWidth),
       _BenchmarkPreviewSection.operations =>
@@ -1610,139 +1386,197 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     };
   }
 
-  Future<void> _openResultsWorkspace(BenchmarkRun? run) async {
-    final selectedRun = _liveBenchmarkRun(run);
-    final summary = controller.benchmarkSummaryForRun(selectedRun);
-    if (!mounted || summary == null) {
-      return;
-    }
+  Future<void> _openResultsWorkspace(BenchmarkRun run) async {
+    if (!mounted || run.resultSummary == null) return;
+    _enabledOperations.clear();
+    _previewSection = _BenchmarkPreviewSection.latency;
     await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, dialogSetState) => Dialog(
-          insetPadding: const EdgeInsets.all(24),
-          clipBehavior: Clip.antiAlias,
-          constraints: const BoxConstraints(maxWidth: 1400),
-          child: FractionallySizedBox(
-            widthFactor: 0.94,
-            heightFactor: 0.94,
-            child: DefaultTabController(
-              length: 3,
-              child: ControllerContentFrame(
-                controller: controller,
-                signature: () => (controller.settings, _liveBenchmarkRun(run)),
-                builder: (context) {
-                  final liveRun = _liveBenchmarkRun(run);
-                  final liveSummary =
-                      controller.benchmarkSummaryForRun(liveRun);
-                  if (liveSummary != null) {
-                    _syncOperationFilter(_availableOperations(liveSummary));
-                  }
-                  return Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+            builder: (context, updateUi) => Dialog(
+                insetPadding: const EdgeInsets.all(12),
+                clipBehavior: Clip.antiAlias,
+                constraints: const BoxConstraints(maxWidth: 1500),
+                child: ControllerContentFrame(
+                    controller: controller,
+                    signature: () =>
+                        (controller.settings, _liveBenchmarkRun(run)),
+                    builder: (context) {
+                      final selected = _liveBenchmarkRun(run) ?? run;
+                      final summary = selected.resultSummary;
+                      if (summary == null) {
+                        return const Center(
+                            child: Text('Waiting for summary data…'));
+                      }
+                      _syncOperationFilter(_availableOperations(summary));
+                      return _detailLayout(
+                          context, selected, summary, updateUi);
+                    }))));
+  }
+
+  Widget _detailLayout(BuildContext context, BenchmarkRun run,
+      BenchmarkResultSummary summary, StateSetter updateUi) {
+    final theme = Theme.of(context);
+    final config = run.config;
+    final start = run.startedAt.toLocal();
+    final locale = MaterialLocalizations.of(context);
+    final profile =
+        controller.profiles.where((p) => p.id == config.profileId).firstOrNull;
+    final elapsed = run.activeElapsedSeconds?.toStringAsFixed(1);
+    final partial = const {'stopped', 'failed'}.contains(run.status);
+    void select(_BenchmarkPreviewSection value) =>
+        updateUi(() => _previewSection = value);
+    final info = [
+      profile?.name ?? config.profileId,
+      config.engineId,
+      '${config.concurrentThreads} workers',
+      locale.formatMediumDate(start),
+      locale.formatTimeOfDay(TimeOfDay.fromDateTime(start)),
+      if (elapsed != null) '$elapsed s active',
+    ].join('  ·  ');
+    return LayoutBuilder(builder: (context, bounds) {
+      final wide = bounds.maxWidth >= 980 &&
+          MediaQuery.textScalerOf(context).scale(14) < 19 &&
+          bounds.maxHeight > 520;
+      final navigation = wide
+          ? SizedBox(
+              width: 218,
+              child: ListView(
+                  primary: false,
+                  padding: const EdgeInsets.all(10),
+                  children: [
+                    for (final section in _BenchmarkPreviewSection.values) ...[
+                      if (section == _BenchmarkPreviewSection.metrics)
+                        const Divider(height: 24),
+                      ListTile(
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(9)),
+                          dense: true,
+                          contentPadding:
+                              const EdgeInsets.symmetric(horizontal: 10),
+                          horizontalTitleGap: 8,
+                          minLeadingWidth: 20,
+                          selected: section == _previewSection,
+                          selectedTileColor: theme.colorScheme.primaryContainer,
+                          selectedColor: theme.colorScheme.onPrimaryContainer,
+                          leading: Icon(_previewIcon(section), size: 18),
+                          title: Text(_previewLabel(section),
+                              style: theme.textTheme.labelLarge),
+                          onTap: () => select(section)),
+                    ]
+                  ]))
+          : CompactSelector<_BenchmarkPreviewSection>(
+              dense: true,
+              selected: _previewSection,
+              onChanged: select,
+              options: [
+                  for (final s in _BenchmarkPreviewSection.values)
+                    CompactSelectorOption(
+                        value: s,
+                        label: _previewLabel(s),
+                        icon: _previewIcon(s))
+                ]);
+      final body = switch (_previewSection) {
+        _BenchmarkPreviewSection.metrics =>
+          _resultsMetricsTab(context, run, summary),
+        _BenchmarkPreviewSection.files => _resultsFilesTab(context, run, wide),
+        _ => LayoutBuilder(
+            builder: (context, c) => SingleChildScrollView(
+                key: ValueKey(_previewSection),
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-                        child: Row(
+                      if (!wide) ...[
+                        Text(info),
+                        const SizedBox(height: 8),
+                        _exports(run),
+                        const SizedBox(height: 12)
+                      ],
+                      if (partial)
+                        Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text('Partial run · ${run.status}',
+                                style: theme.textTheme.titleMedium?.copyWith(
+                                    color: theme.colorScheme.error))),
+                      Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          spacing: 10,
+                          runSpacing: 8,
                           children: [
-                            Container(
-                              width: 36,
-                              height: 36,
-                              decoration: BoxDecoration(
-                                borderRadius: BorderRadius.circular(10),
-                                color: Theme.of(dialogContext)
-                                    .colorScheme
-                                    .primaryContainer
-                                    .withValues(alpha: 0.55),
-                              ),
-                              child: Icon(
-                                Icons.query_stats,
-                                size: 20,
-                                color:
-                                    Theme.of(dialogContext).colorScheme.primary,
-                              ),
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    'Benchmark results workspace',
-                                    style: Theme.of(dialogContext)
-                                        .textTheme
-                                        .titleLarge,
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    liveRun == null
-                                        ? 'No run selected'
-                                        : 'Viewing ${liveRun.id}',
-                                    style: Theme.of(dialogContext)
-                                        .textTheme
-                                        .bodySmall,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ],
-                              ),
-                            ),
-                            if (liveRun != null)
-                              _statusChip(dialogContext, liveRun.status),
-                            const SizedBox(width: 8),
-                            IconButton(
-                              tooltip: 'Close',
-                              onPressed: () =>
-                                  Navigator.of(dialogContext).pop(),
-                              icon: const Icon(Icons.close),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const TabBar(
-                        isScrollable: true,
-                        tabs: [
-                          Tab(text: 'Charts'),
-                          Tab(text: 'Metrics'),
-                          Tab(text: 'Files'),
-                        ],
-                      ),
-                      Expanded(
-                        child: liveSummary == null
-                            ? const Center(
-                                child: Text(
-                                  'Summary data is still arriving. This view will refresh automatically.',
-                                ),
-                              )
-                            : TabBarView(
-                                children: [
-                                  _resultsChartsTab(
-                                    dialogContext,
-                                    liveRun,
-                                    liveSummary,
-                                    updateUi: dialogSetState,
-                                  ),
-                                  _resultsMetricsTab(
-                                    dialogContext,
-                                    liveRun,
-                                    liveSummary,
-                                  ),
-                                  _resultsFilesTab(
-                                    dialogContext,
-                                    liveRun,
-                                    liveSummary,
-                                  ),
-                                ],
-                              ),
-                      ),
-                    ],
-                  );
-                },
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
+                            _previewControls(context, summary,
+                                updateUi: updateUi),
+                            OutlinedButton.icon(
+                                onPressed: () => _exportPreviewImage(run,
+                                    exportKey: _resultsDialogChartExportKey),
+                                icon:
+                                    const Icon(Icons.image_outlined, size: 16),
+                                label: const Text('Export PNG'))
+                          ]),
+                      const SizedBox(height: 10),
+                      RepaintBoundary(
+                          key: _resultsDialogChartExportKey,
+                          child: ColoredBox(
+                              color: theme.colorScheme.surface,
+                              child: Padding(
+                                  padding: const EdgeInsets.all(12),
+                                  child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.stretch,
+                                      children: [
+                                        Text(
+                                            '${config.bucketName}  ·  ${config.engineId}  ·  ${locale.formatShortDate(start)}  ·  ${config.workloadType}  ·  ${config.objectSizes.map(formatBenchmarkSize).join(", ")}',
+                                            style: theme.textTheme.bodySmall),
+                                        const SizedBox(height: 10),
+                                        _previewSectionContent(
+                                            context,
+                                            summary,
+                                            BoxConstraints(
+                                                maxWidth: math.max(
+                                                    0, c.maxWidth - 56),
+                                                maxHeight: math.max(
+                                                    300, c.maxHeight - 170)))
+                                      ])))),
+                    ])))
+      };
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Padding(
+            padding: const EdgeInsets.fromLTRB(18, 12, 10, 12),
+            child: Row(children: [
+              Expanded(
+                  child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                    Text(
+                        config.bucketName.isEmpty
+                            ? 'Benchmark results'
+                            : config.bucketName,
+                        style: theme.textTheme.titleLarge,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis),
+                    if (wide) Text(info, style: theme.textTheme.bodySmall)
+                  ])),
+              if (wide) ...[
+                _statusChip(context, run.status),
+                const SizedBox(width: 12),
+                _exports(run)
+              ],
+              IconButton(
+                  tooltip: 'Close',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close))
+            ])),
+        const Divider(height: 1),
+        if (!wide) navigation,
+        Expanded(
+            child:
+                Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          if (wide) ...[navigation, const VerticalDivider(width: 1)],
+          Expanded(
+              child: KeyedSubtree(key: ValueKey(_previewSection), child: body))
+        ]))
+      ]);
+    });
   }
 
   BenchmarkRun? _liveBenchmarkRun(BenchmarkRun? run) {
@@ -1758,113 +1592,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
       }
     }
     return run;
-  }
-
-  Widget _resultsChartsTab(
-      BuildContext context, BenchmarkRun? run, BenchmarkResultSummary summary,
-      {required StateSetter updateUi}) {
-    return Padding(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (run != null)
-                OutlinedButton.icon(
-                  onPressed: () => controller.exportBenchmarkResults(
-                    'csv',
-                    run: run,
-                  ),
-                  icon: const Icon(Icons.table_chart_outlined),
-                  label: const Text('Export selected CSV'),
-                ),
-              if (run != null)
-                OutlinedButton.icon(
-                  onPressed: () => controller.exportBenchmarkResults(
-                    'json',
-                    run: run,
-                  ),
-                  icon: const Icon(Icons.data_object),
-                  label: const Text('Export selected JSON'),
-                ),
-              OutlinedButton.icon(
-                onPressed: () => _exportPreviewImage(
-                  run,
-                  exportKey: _resultsDialogChartExportKey,
-                ),
-                icon: const Icon(Icons.image_outlined),
-                label: const Text('Export current chart PNG'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                CompactSelector<_BenchmarkPreviewSection>(
-                  selected: _previewSection,
-                  wrap: true,
-                  dense: true,
-                  onChanged: (section) {
-                    updateUi(() {
-                      _previewSection = section;
-                    });
-                  },
-                  options: _BenchmarkPreviewSection.values
-                      .map(
-                        (section) => CompactSelectorOption(
-                          value: section,
-                          icon: _previewIcon(section),
-                          label: _previewLabel(section),
-                        ),
-                      )
-                      .toList(),
-                ),
-                const SizedBox(height: 12),
-                _metricCards(context, summary),
-                const SizedBox(height: 12),
-                _previewControls(context, summary, updateUi: updateUi),
-                const SizedBox(height: 12),
-                Expanded(
-                  child: RepaintBoundary(
-                    key: _resultsDialogChartExportKey,
-                    child: Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(18),
-                        color: Theme.of(context)
-                            .colorScheme
-                            .surfaceContainerLowest,
-                      ),
-                      child: LayoutBuilder(
-                        builder: (context, constraints) =>
-                            SingleChildScrollView(
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              minHeight: constraints.maxHeight,
-                            ),
-                            child: _previewSectionContent(
-                              context,
-                              summary,
-                              constraints,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
   }
 
   Widget _resultsMetricsTab(
@@ -1886,47 +1613,63 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  Widget _resultsFilesTab(
-    BuildContext context,
-    BenchmarkRun? run,
-    BenchmarkResultSummary summary,
-  ) {
-    if (run == null) {
-      return const Center(child: Text('No output files available yet.'));
-    }
-    return ListView(
-      padding: const EdgeInsets.all(20),
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text('Output files',
-                  style: Theme.of(context).textTheme.titleMedium),
-            ),
+  Widget _resultsFilesTab(BuildContext context, BenchmarkRun run, bool wide) {
+    final entries = _outputFileEntries(run)
+        .where((entry) => entry.value.trim().isNotEmpty)
+        .toList();
+    return ListView(padding: const EdgeInsets.all(18), children: [
+      _sectionHeader(context, Icons.folder_outlined, 'Output files'),
+      const SizedBox(height: 10),
+      SelectableText(run.id),
+      const SizedBox(height: 12),
+      Wrap(spacing: 8, runSpacing: 8, children: [
+        if (entries.isNotEmpty)
+          OutlinedButton.icon(
+              onPressed: () =>
+                  controller.openPath(_parentDirectory(entries.first.value)),
+              icon: const Icon(Icons.folder_open),
+              label: const Text('Open results folder')),
+        if (!wide) _exports(run)
+      ]),
+      const SizedBox(height: 16),
+      if (entries.isEmpty) const Text('No output files available yet.'),
+      for (final entry in entries)
+        _outputFileTile(context, entry.key, entry.value),
+    ]);
+  }
+
+  Widget _outputFileTile(BuildContext context, String label, String path) {
+    if (path.trim().isEmpty) return const SizedBox.shrink();
+    return Padding(
+        padding: const EdgeInsets.only(bottom: 10),
+        child: _surface(
+            Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          Text(label, style: Theme.of(context).textTheme.titleMedium),
+          const SizedBox(height: 4),
+          SelectableText(path),
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, runSpacing: 8, children: [
             OutlinedButton.icon(
-              onPressed: () => controller.openPath(
-                _parentDirectory(run.config.csvOutputPath),
-              ),
-              icon: const Icon(Icons.folder_open_outlined, size: 16),
-              label: const Text('Open results folder'),
-            ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        Text(
-          'Each run writes its artifacts into a folder named after the run ID.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-        const SizedBox(height: 8),
-        ..._outputFileEntries(run)
-            .map((entry) => _outputFileTile(context, entry.key, entry.value)),
-        const SizedBox(height: 12),
-        Text(
-          'Use this view when you want the result artifacts without the chart preview taking space.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-      ],
-    );
+                onPressed: () => controller.openPath(path),
+                icon: const Icon(Icons.open_in_new, size: 16),
+                label: const Text('Open file')),
+            OutlinedButton.icon(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: path));
+                  if (context.mounted) {
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                        const SnackBar(content: Text('Path copied.')));
+                  }
+                },
+                icon: const Icon(Icons.copy, size: 16),
+                label: const Text('Copy path')),
+            OutlinedButton.icon(
+                onPressed: () =>
+                    controller.openPath(path, revealInFolder: true),
+                icon: const Icon(Icons.folder_open, size: 16),
+                label: const Text('Show in folder')),
+          ]),
+        ])));
   }
 
   Widget _detailedMetricsSection(
@@ -1938,7 +1681,10 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     final cards = <MapEntry<String, String>>[
       MapEntry(
         'Sample windows',
-        '${formatMeasuredCount(detailMetrics['sampleCount'])} x ${formatMeasuredCount(detailMetrics['sampleWindowSeconds'])}s',
+        detailMetrics['sampleCount'] is num &&
+                detailMetrics['sampleWindowSeconds'] is num
+            ? '${detailMetrics['sampleCount']} × ${detailMetrics['sampleWindowSeconds']} s'
+            : '—',
       ),
       MapEntry(
         'Average bandwidth',
@@ -1960,7 +1706,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
         'Object sizes',
         run == null
             ? '${summary.sizeLatencyBuckets.length} tracked'
-            : run.config.objectSizes.map(_formatSizeLabel).join(', '),
+            : run.config.objectSizes.map(formatBenchmarkSize).join(', '),
       ),
     ];
 
@@ -1971,7 +1717,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
             style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
         Text(
-          'Final benchmark metrics with timeline density, bandwidth, and workload context.',
+          'A dash indicates a measurement this run did not report.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 12),
@@ -2012,57 +1758,65 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('Operation detail',
-            style: Theme.of(context).textTheme.titleMedium),
+        Text('Operations', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 4),
         Text(
           'Per-operation counts, throughput, and latency percentiles.',
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 8),
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: DataTable(
-            columns: const [
-              DataColumn(label: Text('Op')),
-              DataColumn(label: Text('Count')),
-              DataColumn(label: Text('Share')),
-              DataColumn(label: Text('Avg ops/s')),
-              DataColumn(label: Text('Peak ops/s')),
-              DataColumn(label: Text('P50')),
-              DataColumn(label: Text('P95')),
-              DataColumn(label: Text('P99')),
-            ],
-            rows: operationDetails
-                .map(
-                  (detail) => DataRow(
-                    cells: [
-                      DataCell(Text('${detail['operation'] ?? '-'}')),
-                      DataCell(Text(formatMeasuredCount(detail['count']))),
-                      DataCell(
-                        Text(
-                            '${formatMeasuredMetric(detail['sharePct'], decimals: 1)}%'),
-                      ),
-                      DataCell(
-                        Text(formatMeasuredMetric(detail['avgOpsPerSecond'],
-                            decimals: 1)),
-                      ),
-                      DataCell(
-                        Text(formatMeasuredMetric(detail['peakOpsPerSecond'],
-                            decimals: 1)),
-                      ),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(detail['p50LatencyMs'], decimals: 1)} ms')),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(detail['p95LatencyMs'], decimals: 1)} ms')),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(detail['p99LatencyMs'], decimals: 1)} ms')),
-                    ],
-                  ),
-                )
-                .toList(),
-          ),
-        ),
+        LayoutBuilder(
+            builder: (context, bounds) => SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: ConstrainedBox(
+                      constraints: BoxConstraints(minWidth: bounds.maxWidth),
+                      child: DataTable(
+                        columnSpacing: 28,
+                        horizontalMargin: 12,
+                        columns: const [
+                          DataColumn(label: Text('Op')),
+                          DataColumn(label: Text('Count')),
+                          DataColumn(label: Text('Share')),
+                          DataColumn(label: Text('Avg ops/s')),
+                          DataColumn(label: Text('Peak ops/s')),
+                          DataColumn(label: Text('Avg latency')),
+                          DataColumn(label: Text('P50')),
+                          DataColumn(label: Text('P95')),
+                          DataColumn(label: Text('P99')),
+                        ],
+                        rows: operationDetails
+                            .map(
+                              (detail) => DataRow(
+                                cells: [
+                                  DataCell(
+                                      Text('${detail['operation'] ?? '-'}')),
+                                  DataCell(Text(
+                                      formatMeasuredCount(detail['count']))),
+                                  DataCell(
+                                    Text(_unit(detail['sharePct'], '%')),
+                                  ),
+                                  DataCell(
+                                    Text(formatMeasuredMetric(
+                                        detail['avgOpsPerSecond'],
+                                        decimals: 1)),
+                                  ),
+                                  DataCell(
+                                    Text(_unit(detail['peakOpsPerSecond'], '')),
+                                  ),
+                                  DataCell(Text(
+                                      _unit(detail['avgLatencyMs'], ' ms'))),
+                                  DataCell(Text(
+                                      _unit(detail['p50LatencyMs'], ' ms'))),
+                                  DataCell(Text(
+                                      _unit(detail['p95LatencyMs'], ' ms'))),
+                                  DataCell(Text(
+                                      _unit(detail['p99LatencyMs'], ' ms'))),
+                                ],
+                              ),
+                            )
+                            .toList(),
+                      )),
+                )),
       ],
     );
   }
@@ -2100,17 +1854,13 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                 .map(
                   (bucket) => DataRow(
                     cells: [
-                      DataCell(Text(_formatSizeLabel(
+                      DataCell(Text(formatBenchmarkSize(
                           (bucket['sizeBytes'] as num?)?.toInt() ?? 0))),
                       DataCell(Text(formatMeasuredCount(bucket['count']))),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(bucket['avgLatencyMs'], decimals: 1)} ms')),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(bucket['p50LatencyMs'], decimals: 1)} ms')),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(bucket['p95LatencyMs'], decimals: 1)} ms')),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(bucket['p99LatencyMs'], decimals: 1)} ms')),
+                      DataCell(Text(_unit(bucket['avgLatencyMs'], ' ms'))),
+                      DataCell(Text(_unit(bucket['p50LatencyMs'], ' ms'))),
+                      DataCell(Text(_unit(bucket['p95LatencyMs'], ' ms'))),
+                      DataCell(Text(_unit(bucket['p99LatencyMs'], ' ms'))),
                     ],
                   ),
                 )
@@ -2163,10 +1913,8 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                       DataCell(
                         Text(_formatBytesPerSecond(window['bytesPerSecond'])),
                       ),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(window['averageLatencyMs'], decimals: 1)} ms')),
-                      DataCell(Text(
-                          '${formatMeasuredMetric(window['p95LatencyMs'], decimals: 1)} ms')),
+                      DataCell(Text(_unit(window['averageLatencyMs'], ' ms'))),
+                      DataCell(Text(_unit(window['p95LatencyMs'], ' ms'))),
                       DataCell(Text(_formatOperationMix(window['operations']))),
                     ],
                   ),
@@ -2185,11 +1933,18 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
   }) {
     final operations = _availableOperations(summary);
     final enabledOperations = _enabledOperationsFor(summary);
+    final showOperations = operations.isNotEmpty &&
+        !const {
+          _BenchmarkPreviewSection.checksums,
+          _BenchmarkPreviewSection.sizes
+        }.contains(_previewSection) &&
+        (_previewSection != _BenchmarkPreviewSection.throughput ||
+            _hasBreakdown(summary));
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (_previewSection != _BenchmarkPreviewSection.checksums)
+        if (showOperations)
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -2226,8 +1981,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
               ),
             ],
           ),
-        if (_previewSection != _BenchmarkPreviewSection.checksums)
-          const SizedBox(height: 8),
+        if (showOperations) const SizedBox(height: 8),
         Wrap(
           spacing: 8,
           runSpacing: 8,
@@ -2329,73 +2083,13 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  Widget _latencyPreview(
-    BuildContext context,
-    BenchmarkResultSummary summary,
-    double maxWidth,
-  ) {
-    final percentiles = _sortedPercentiles(summary);
-    final operations = _enabledOperationsFor(summary);
-    final width = math
-        .max(maxWidth, operations.length * percentiles.length * 110)
-        .toDouble();
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('Latency percentiles by operation',
-            style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 4),
-        Text(
-          'Compare the available percentile bands across the selected operations.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-        const SizedBox(height: 12),
-        SizedBox(
-          height: 320,
-          child: Scrollbar(
-            thumbVisibility: width > maxWidth,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SizedBox(
-                width: width,
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: operations
-                      .map(
-                        (operation) => Expanded(
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            child: _groupedBars(
-                              context,
-                              title: operation,
-                              entries: percentiles
-                                  .where((entry) =>
-                                      summary.latencyPercentilesByOperationMs[
-                                          operation]?[entry.key] !=
-                                      null)
-                                  .map(
-                                    (entry) => MapEntry(
-                                      entry.key.toUpperCase(),
-                                      summary.latencyPercentilesByOperationMs[
-                                          operation]![entry.key]!,
-                                    ),
-                                  )
-                                  .toList(),
-                              suffix: ' ms',
-                            ),
-                          ),
-                        ),
-                      )
-                      .toList(),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
+  Widget _latencyPreview(BuildContext context, BenchmarkResultSummary summary,
+          double maxWidth) =>
+      Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        BenchmarkPercentiles(
+            summary: summary, operations: _enabledOperationsFor(summary)),
+        _WindowTrends(samples: summary.throughputSeries),
+      ]);
 
   Widget _operationsPreview(
     BuildContext context,
@@ -2451,8 +2145,12 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     return _timeSeriesSection(
       context,
       title: 'Throughput over time',
-      subtitle: 'Filter by operation or view the combined series.',
-      series: _throughputSeries(summary),
+      subtitle: _hasBreakdown(summary)
+          ? 'Completed operations per second by operation.'
+          : 'Total completed operations per second.',
+      series: _hasBreakdown(summary)
+          ? _operationSeries(summary)
+          : _combinedSeries(summary),
       chartHeight: math.max(260, constraints.maxHeight - 80),
       style: _throughputStyle,
     );
@@ -2484,7 +2182,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
       context,
       title: 'Normalized latency over time',
       subtitle:
-          'Latency scaled to ${_normalizationLabel(_normalizationTarget)} for easier comparison across object sizes.',
+          'Estimated latency at ${_normalizationLabel(_normalizationTarget)} assuming linear scaling with ${summary.latencyTimeline.isNotEmpty ? "each request’s object size" : "the mean size of the reported buckets"}.',
       series: _normalizedLatencySeries(summary),
       chartHeight: math.max(260, constraints.maxHeight - 80),
       style: _normalizedLatencyStyle,
@@ -2502,7 +2200,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     final entries = summary.sizeLatencyBuckets
         .where((item) => item[field] is num)
         .map((item) => MapEntry(
-            _formatSizeLabel((item['sizeBytes'] as num?)?.toInt() ?? 0),
+            formatBenchmarkSize((item['sizeBytes'] as num?)?.toInt() ?? 0),
             (item[field] as num).toDouble()))
         .toList();
 
@@ -2517,7 +2215,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
           style: Theme.of(context).textTheme.bodySmall,
         ),
         const SizedBox(height: 12),
-        if (_sizeChartStyle == _SizeChartStyle.bars)
+        if (entries.isEmpty)
+          const Text('No samples for this measurement.')
+        else if (_sizeChartStyle == _SizeChartStyle.bars)
           SizedBox(
             height: 320,
             child: SingleChildScrollView(
@@ -2569,11 +2269,14 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     }
     final scheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final colors = <Color>[
-      scheme.primary,
-      scheme.secondary,
-      scheme.tertiary,
-      scheme.error,
+    final colors = [
+      for (final stat in stats)
+        switch (stat.key) {
+          'validated_success' => scheme.primary,
+          'validated_failure' => scheme.error,
+          'not_used' => scheme.outline,
+          _ => scheme.tertiary
+        }
     ];
     final total = stats.fold<int>(0, (current, entry) => current + entry.value);
 
@@ -2619,7 +2322,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                           style: textTheme.headlineSmall,
                         ),
                         Text(
-                          'checks',
+                          'operations',
                           style: textTheme.labelMedium,
                         ),
                       ],
@@ -2795,28 +2498,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  Widget _groupedBars(
-    BuildContext context, {
-    required String title,
-    required List<MapEntry<String, double>> entries,
-    required String suffix,
-  }) {
-    return Column(
-      children: [
-        Text(title, style: Theme.of(context).textTheme.titleSmall),
-        const SizedBox(height: 12),
-        Expanded(
-          child: _barsForEntries(
-            context,
-            title: title,
-            entries: entries,
-            suffix: suffix,
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _barsForEntries(
     BuildContext context, {
     required String title,
@@ -2922,104 +2603,40 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  Widget _outputFileTile(BuildContext context, String label, String path) {
-    if (path.trim().isEmpty) {
-      return const SizedBox.shrink();
-    }
-    final theme = Theme.of(context);
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(14),
-        onTap: () => controller.openPath(path),
-        child: Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: theme.colorScheme.outlineVariant),
-          ),
-          child: Row(
-            children: [
-              const Icon(Icons.link_outlined),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(label, style: theme.textTheme.labelLarge),
-                    const SizedBox(height: 2),
-                    Text(
-                      path,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.primary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              IconButton(
-                tooltip: 'Open file location',
-                onPressed: () =>
-                    controller.openPath(path, revealInFolder: true),
-                icon: const Icon(Icons.folder_open_outlined),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
+  Widget _presetSelector(BuildContext context, BenchmarkConfig config) {
+    final activeId = _activePresetId(config);
+    return Wrap(spacing: 8, runSpacing: 6, children: [
+      for (final preset in _presets)
+        ChoiceChip(
+            key: ValueKey('benchmark-preset-${preset.id}'),
+            label: Text(preset.label),
+            tooltip: preset.tooltipFor(config.engineId),
+            selected: activeId == preset.id,
+            onSelected: (_) => _applyBenchmarkPreset(preset)),
+      if (activeId == null) const Chip(label: Text('Custom')),
+    ]);
   }
 
-  Widget _presetSelector(BuildContext context, BenchmarkConfig config) {
-    final activePresetId = _activePresetId(config);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('Presets', style: Theme.of(context).textTheme.titleMedium),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final preset in _benchmarkPresets)
-              ChoiceChip(
-                key: ValueKey('benchmark-preset-${preset.id}'),
-                label: Text(preset.label),
-                tooltip: preset.description,
-                selected: activePresetId == preset.id,
-                onSelected: (_) => _applyBenchmarkPreset(preset),
-              ),
-            ChoiceChip(
-              key: const ValueKey('benchmark-preset-custom'),
-              label: const Text('Custom'),
-              tooltip:
-                  'Active when the fields below differ from every preset. Edit any field to get here.',
-              selected: activePresetId == null,
-              onSelected: (_) {},
-            ),
-          ],
-        ),
-        const SizedBox(height: 6),
-        Container(
-          padding: const EdgeInsets.all(10),
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            color: Theme.of(context).colorScheme.surfaceContainerHighest,
-          ),
-          child: const Text(
-            'Presets fill the fields below; edit anything afterwards and the selection becomes Custom. '
-            'Quick check sanity-tests a target, Standard gives a balanced profile, and Throughput stress '
-            'or IOPS stress are the ones that truly saturate a target.',
-          ),
-        ),
-      ],
-    );
+  Iterable<_BenchmarkPreset> get _presets sync* {
+    final settings = controller.settings;
+    yield _BenchmarkPreset(
+        id: 'defaults',
+        label: 'Defaults',
+        description:
+            'Mixed workload · {workers} threads · 60 s · default pool settings',
+        workloadType: 'mixed',
+        objectSizes: const [65536, 1048576, 8388608],
+        concurrentThreads: settings.transferConcurrency.clamp(1, 64),
+        objectCount: 4096,
+        durationSeconds: 60,
+        maxPoolConnections: settings.maxPoolConnections,
+        validateChecksum: false,
+        reducedLogging: true);
+    yield* _benchmarkPresets;
   }
 
   String? _activePresetId(BenchmarkConfig config) {
-    for (final preset in _benchmarkPresets) {
+    for (final preset in _presets) {
       if (_presetMatchesConfig(preset, config)) {
         return preset.id;
       }
@@ -3028,9 +2645,15 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
   }
 
   bool _presetMatchesConfig(_BenchmarkPreset preset, BenchmarkConfig config) {
+    if (preset.id == 'defaults' &&
+        (config.deleteMode != 'multi-object-post' ||
+            !config.randomData ||
+            !config.inMemoryData)) {
+      return false;
+    }
     if (config.workloadType != preset.workloadType ||
         config.testMode != 'duration' ||
-        config.concurrentThreads != preset.concurrentThreads ||
+        config.concurrentThreads != preset.workersFor(config.engineId) ||
         config.objectCount != preset.objectCount ||
         config.durationSeconds != preset.durationSeconds ||
         config.maxPoolConnections != preset.maxPoolConnections) {
@@ -3062,12 +2685,16 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
   void _applyBenchmarkPreset(_BenchmarkPreset preset) {
     FocusScope.of(context).unfocus();
     final config = controller.benchmarkDraft;
+    final workers = preset.workersFor(config.engineId);
     controller.updateBenchmarkDraft(
       config.copyWith(
         workloadType: preset.workloadType,
+        randomData: preset.id == 'defaults' ? true : null,
+        inMemoryData: preset.id == 'defaults' ? true : null,
+        deleteMode: preset.id == 'defaults' ? 'multi-object-post' : null,
         testMode: 'duration',
         objectSizes: preset.objectSizes,
-        concurrentThreads: preset.concurrentThreads,
+        concurrentThreads: workers,
         objectCount: preset.objectCount,
         durationSeconds: preset.durationSeconds,
         maxPoolConnections: preset.maxPoolConnections,
@@ -3075,8 +2702,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
         reducedLogging: preset.reducedLogging ?? config.reducedLogging,
       ),
     );
-    _setFieldText('objectSizes', preset.objectSizes.join(','));
-    _setFieldText('threads', '${preset.concurrentThreads}');
+    _setFieldText(
+        'objectSizes', preset.objectSizes.map(formatBenchmarkSize).join(', '));
+    _setFieldText('threads', '$workers');
     _setFieldText('datasetObjectCount', '${preset.objectCount}');
     _setFieldText('durationSeconds', '${preset.durationSeconds}');
     _setFieldText('maxPoolConnections', '${preset.maxPoolConnections}');
@@ -3196,53 +2824,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     }
   }
 
-  void _flushBenchmarkEditors() {
-    final draft = controller.benchmarkDraft;
-    controller.updateBenchmarkDraft(
-      draft.copyWith(
-        prefix: _fieldControllers['prefix']?.text ?? draft.prefix,
-        objectSizes:
-            _parseObjectSizes(_fieldControllers['objectSizes']?.text) ??
-                draft.objectSizes,
-        concurrentThreads: _parseIntField('threads') ?? draft.concurrentThreads,
-        objectCount: _parseIntField('datasetObjectCount') ?? draft.objectCount,
-        durationSeconds:
-            _parseIntField('durationSeconds') ?? draft.durationSeconds,
-        operationCount:
-            _parseIntField('operationCount') ?? draft.operationCount,
-        connectTimeoutSeconds: _parseIntField('connectTimeoutSeconds') ??
-            draft.connectTimeoutSeconds,
-        readTimeoutSeconds:
-            _parseIntField('readTimeoutSeconds') ?? draft.readTimeoutSeconds,
-        maxAttempts: _parseIntField('maxAttempts') ?? draft.maxAttempts,
-        maxPoolConnections:
-            _parseIntField('maxPoolConnections') ?? draft.maxPoolConnections,
-        dataCacheMb: _parseIntField('dataCacheMb') ?? draft.dataCacheMb,
-        csvOutputPath:
-            _fieldControllers['csvOutputPath']?.text ?? draft.csvOutputPath,
-        jsonOutputPath:
-            _fieldControllers['jsonOutputPath']?.text ?? draft.jsonOutputPath,
-        logFilePath:
-            _fieldControllers['logFilePath']?.text ?? draft.logFilePath,
-      ),
-    );
-  }
-
-  int? _parseIntField(String fieldKey) {
-    return int.tryParse(_fieldControllers[fieldKey]?.text.trim() ?? '');
-  }
-
-  List<int>? _parseObjectSizes(String? rawValue) {
-    if (rawValue == null) {
-      return null;
-    }
-    final sizes = rawValue
-        .split(',')
-        .map((item) => int.tryParse(item.trim()))
-        .whereType<int>()
-        .toList();
-    return sizes.isEmpty ? null : sizes;
-  }
+  // Every valid edit updates the draft synchronously. An off-screen field can
+  // still contain a previous engine's value, so never replay cached editors.
+  void _flushBenchmarkEditors() => FocusScope.of(context).unfocus();
 
   double _activeBenchmarkSeconds(BenchmarkRun run) {
     final activeElapsedSeconds = run.activeElapsedSeconds;
@@ -3252,7 +2836,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
         run.config.durationSeconds.toDouble(),
       );
     }
-    return DateTime.now()
+    return (run.completedAt ?? DateTime.now())
         .difference(run.startedAt)
         .inSeconds
         .toDouble()
@@ -3346,23 +2930,16 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     ];
   }
 
-  List<MapEntry<String, double>> _sortedPercentiles(
-      BenchmarkResultSummary summary) {
-    final entries = summary.latencyPercentilesMs.entries.toList();
-    const order = <String>['p50', 'p75', 'p90', 'p95', 'p99', 'p999'];
-    entries.sort((left, right) {
-      final leftIndex = order.indexOf(left.key.toLowerCase());
-      final rightIndex = order.indexOf(right.key.toLowerCase());
-      if (leftIndex == -1 || rightIndex == -1) {
-        return left.key.compareTo(right.key);
-      }
-      return leftIndex.compareTo(rightIndex);
-    });
-    return entries;
-  }
-
   List<String> _availableOperations(BenchmarkResultSummary summary) {
-    final operations = summary.operationsByType.keys.toList()..sort();
+    final operations = {
+      ...summary.operationsByType.keys,
+      ...summary.latencyPercentilesByOperationMs.keys,
+      if (summary.operationsByType.isEmpty)
+        for (final window in summary.throughputSeries)
+          if (window['operations'] is Map)
+            ...(window['operations'] as Map).keys.whereType<String>(),
+    }.toList()
+      ..sort();
     return operations;
   }
 
@@ -3383,8 +2960,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
     );
   }
 
-  List<_ChartSeries> _operationSeries(BenchmarkResultSummary summary) =>
-      _enabledOperationsFor(summary)
+  List<_ChartSeries> _operationSeries(BenchmarkResultSummary summary,
+          {bool all = false}) =>
+      (all ? _availableOperations(summary) : _enabledOperationsFor(summary))
           .map((operation) => _ChartSeries(
                 id: operation,
                 color: _seriesColor(operation),
@@ -3402,9 +2980,23 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
           .where((series) => series.points.isNotEmpty)
           .toList();
 
-  List<_ChartSeries> _throughputSeries(BenchmarkResultSummary summary) =>
-      _operationSeries(summary);
-
+  bool _hasBreakdown(BenchmarkResultSummary summary) =>
+      summary.throughputSeries.any((p) =>
+          p['operations'] is Map &&
+          (p['operations'] as Map).values.any((n) => n is num));
+  List<_ChartSeries> _combinedSeries(BenchmarkResultSummary summary) => [
+        _ChartSeries(
+            id: 'Combined',
+            color: Theme.of(context).colorScheme.primary,
+            points: [
+              for (final point in summary.throughputSeries)
+                if (point['opsPerSecond'] is num)
+                  _ChartPoint(
+                      label: _pointLabel(point),
+                      x: _pointX(point),
+                      value: (point['opsPerSecond'] as num).toDouble())
+            ])
+      ];
   List<_ChartSeries> _latencyTimeSeries(BenchmarkResultSummary summary) {
     final timeline = _latencyTimeline(summary);
     if (timeline.isNotEmpty) return _latencyTimelineSeries(summary, timeline);
@@ -3462,6 +3054,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
                 .map(
                   (point) => _ChartPoint(
                     label: point.label,
+                    x: point.x,
                     value: double.parse(
                       ((point.value / sizeMiB) * targetMiB).toStringAsFixed(1),
                     ),
@@ -3520,7 +3113,9 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
             points: timeline
                 .where(
               (entry) =>
-                  entry['operation']?.toString().toUpperCase() == operation,
+                  entry['operation']?.toString().toUpperCase() == operation &&
+                  entry['latencyMs'] is num &&
+                  (!normalized || _intMetric(entry['sizeBytes']) > 0),
             )
                 .map((entry) {
               final latency = _doubleMetric(entry['latencyMs']);
@@ -3561,12 +3156,14 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
   String _previewLabel(_BenchmarkPreviewSection section) {
     return switch (section) {
       _BenchmarkPreviewSection.latency => 'Percentiles',
-      _BenchmarkPreviewSection.operations => 'Op mix',
-      _BenchmarkPreviewSection.throughput => 'Throughput/time',
-      _BenchmarkPreviewSection.latencyOverTime => 'Latency/time',
-      _BenchmarkPreviewSection.normalizedLatency => 'Latency normalized',
+      _BenchmarkPreviewSection.operations => 'Operation mix',
+      _BenchmarkPreviewSection.throughput => 'Throughput',
+      _BenchmarkPreviewSection.latencyOverTime => 'Latency over time',
+      _BenchmarkPreviewSection.normalizedLatency => 'Normalized latency',
       _BenchmarkPreviewSection.sizes => 'By size',
       _BenchmarkPreviewSection.checksums => 'Checksums',
+      _BenchmarkPreviewSection.metrics => 'Metrics',
+      _BenchmarkPreviewSection.files => 'Files',
     };
   }
 
@@ -3579,6 +3176,8 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
       _BenchmarkPreviewSection.normalizedLatency => Icons.scale_outlined,
       _BenchmarkPreviewSection.sizes => Icons.stacked_bar_chart_outlined,
       _BenchmarkPreviewSection.checksums => Icons.verified_outlined,
+      _BenchmarkPreviewSection.metrics => Icons.table_rows_outlined,
+      _BenchmarkPreviewSection.files => Icons.folder_outlined,
     };
   }
 
@@ -3611,19 +3210,6 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
       _SizeChartStyle.bars => 'Bars',
       _SizeChartStyle.line => 'Line',
     };
-  }
-
-  String _formatSizeLabel(int sizeBytes) {
-    if (sizeBytes >= 1024 * 1024 * 1024) {
-      return '${(sizeBytes / (1024 * 1024 * 1024)).toStringAsFixed(0)} GiB';
-    }
-    if (sizeBytes >= 1024 * 1024) {
-      return '${(sizeBytes / (1024 * 1024)).toStringAsFixed(0)} MiB';
-    }
-    if (sizeBytes >= 1024) {
-      return '${(sizeBytes / 1024).toStringAsFixed(0)} KiB';
-    }
-    return '$sizeBytes B';
   }
 
   String _pointLabel(
@@ -3696,8 +3282,7 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
           }();
     final first = summaryPoints.first.label;
     final last = summaryPoints.last.label;
-    final count =
-        explicitPoints.isNotEmpty ? explicitPoints.length : points.length;
+    final count = summaryPoints.length;
     final firstSeconds = _labelSeconds(first);
     final secondSeconds =
         summaryPoints.length > 1 ? _labelSeconds(summaryPoints[1].label) : null;
@@ -3776,35 +3361,52 @@ class _BenchmarkWorkspaceState extends State<BenchmarkWorkspace> {
       return;
     }
 
-    final image = await boundary.toImage(
-      pixelRatio: math.max(2, MediaQuery.of(context).devicePixelRatio),
-    );
-    final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (bytes == null) {
+    try {
+      final image = await boundary.toImage(
+        pixelRatio: math.max(2, MediaQuery.of(context).devicePixelRatio),
+      );
+      final ByteData? bytes;
+      try {
+        bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      } finally {
+        image.dispose();
+      }
+      if (bytes == null) {
+        controller.showBannerMessage(
+          'Preview image export failed because no image data was returned.',
+          category: 'Benchmark',
+          source: 'benchmark',
+        );
+        return;
+      }
+
+      if (!mounted) return;
+      final safeRunId = (run?.id ?? 'benchmark-preview').replaceAll(
+        RegExp(r'[^A-Za-z0-9._-]'),
+        '_',
+      );
+      final file = File(
+        '${controller.settings.downloadPath}${Platform.pathSeparator}$safeRunId-preview-${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+      final buffer = bytes.buffer;
+      await file.writeAsBytes(
+        Uint8List.view(buffer, bytes.offsetInBytes, bytes.lengthInBytes),
+      );
+      if (!mounted) return;
       controller.showBannerMessage(
-        'Preview image export failed because no image data was returned.',
+        'Benchmark preview exported to ${file.path}.',
         category: 'Benchmark',
         source: 'benchmark',
       );
-      return;
+    } on Exception {
+      if (mounted) {
+        controller.showBannerMessage(
+            'Could not export the chart. Check the download folder and try again.',
+            category: 'Benchmark',
+            source: 'benchmark',
+            severity: BannerSeverity.error);
+      }
     }
-
-    final safeRunId = (run?.id ?? 'benchmark-preview').replaceAll(
-      RegExp(r'[^A-Za-z0-9._-]'),
-      '_',
-    );
-    final file = File(
-      '${controller.settings.downloadPath}${Platform.pathSeparator}$safeRunId-preview-${DateTime.now().millisecondsSinceEpoch}.png',
-    );
-    final buffer = bytes.buffer;
-    await file.writeAsBytes(
-      Uint8List.view(buffer, bytes.offsetInBytes, bytes.lengthInBytes),
-    );
-    controller.showBannerMessage(
-      'Benchmark preview exported to ${file.path}.',
-      category: 'Benchmark',
-      source: 'benchmark',
-    );
   }
 }
 
@@ -4488,5 +4090,167 @@ class _LineChartPainter extends CustomPainter {
     }
     final decimals = value >= 100 ? 0 : (value >= 10 ? 1 : 2);
     return value.toStringAsFixed(decimals);
+  }
+}
+
+/// A single sample selection drives both plots. Keep pointer updates inside
+/// this subtree so inspecting a sample never rebuilds the results dialog.
+class _WindowTrends extends StatefulWidget {
+  const _WindowTrends({required this.samples});
+  final List<Map<String, Object?>> samples;
+  @override
+  State<_WindowTrends> createState() => _WindowTrendsState();
+}
+
+class _WindowTrendsState extends State<_WindowTrends> {
+  int? _selected;
+  late bool latency;
+  final points = <(double, double, double)>[];
+  final series = <List<_ChartSeries>>[];
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _prepare();
+  }
+
+  @override
+  void didUpdateWidget(_WindowTrends oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(widget.samples, oldWidget.samples)) _prepare();
+  }
+
+  void _prepare() {
+    points.clear();
+    series.clear();
+    final theme = Theme.of(context);
+    final windows = widget.samples;
+    latency = windows.any((s) => s['p95LatencyMs'] is num);
+    final key = latency ? 'p95LatencyMs' : 'bytesPerSecond';
+    final divisor = latency ? 1 : 1048576;
+
+    for (final window in windows) {
+      final time = window['second'],
+          ops = window['opsPerSecond'],
+          value = window[key];
+      if (time is! num ||
+          ops is! num ||
+          value is! num ||
+          !time.isFinite ||
+          !ops.isFinite ||
+          !value.isFinite) {
+        continue;
+      }
+      points.add((time.toDouble(), ops.toDouble(), value / divisor));
+    }
+    points.sort((a, b) => a.$1.compareTo(b.$1));
+    for (final axis in [0, 1]) {
+      series.add([
+        _ChartSeries(
+            id: axis == 0 ? 'Throughput' : 'Sample',
+            color: axis == 0
+                ? theme.colorScheme.primary
+                : theme.colorScheme.tertiary,
+            points: [
+              for (final p in points)
+                _ChartPoint(
+                    label: '${p.$1}s', x: p.$1, value: axis == 0 ? p.$2 : p.$3)
+            ])
+      ]);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    if (points.length < 2) return const SizedBox.shrink();
+    final index = (_selected ?? points.length - 1).clamp(0, points.length - 1);
+    final current = points[index];
+    Widget track(String label, int axis, String unit) {
+      return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Text(
+            '$label   ·   ${(axis == 0 ? current.$2 : current.$3).toStringAsFixed(1)} $unit',
+            style: theme.textTheme.titleSmall),
+        const SizedBox(height: 4),
+        LayoutBuilder(builder: (context, c) {
+          const left = _LineChartPainter._leftPadding;
+          final width = math.max(
+              1.0, c.maxWidth - left - _LineChartPainter._rightPadding);
+          final span = math.max(0.001, points.last.$1 - points.first.$1);
+          void select(double dx) {
+            final time = (dx - left) * span / width + points.first.$1;
+            var near = 0, hi = points.length - 1;
+            while (near < hi) {
+              final mid = (near + hi) ~/ 2;
+              if (points[mid].$1 < time) {
+                near = mid + 1;
+              } else {
+                hi = mid;
+              }
+            }
+            if (near > 0 &&
+                time - points[near - 1].$1 < points[near].$1 - time) {
+              near--;
+            }
+            if (index != near) setState(() => _selected = near);
+          }
+
+          return MouseRegion(
+              onHover: (event) => select(event.localPosition.dx),
+              child: GestureDetector(
+                  onTapDown: (event) => select(event.localPosition.dx),
+                  behavior: HitTestBehavior.opaque,
+                  child: SizedBox(
+                      key: ValueKey('benchmark-window-$axis'),
+                      height: 138,
+                      child: Stack(fit: StackFit.expand, children: [
+                        CustomPaint(
+                            painter: _LineChartPainter(
+                                series: series[axis],
+                                textColor: theme.colorScheme.onSurface,
+                                gridColor: theme.colorScheme.outlineVariant,
+                                area: true,
+                                suffix: ' $unit',
+                                smooth: false)),
+                        Positioned(
+                            left: left +
+                                width * (current.$1 - points.first.$1) / span,
+                            top: _LineChartPainter._topPadding,
+                            bottom: _LineChartPainter._bottomPadding,
+                            child: Container(
+                                width: 1,
+                                color: theme.colorScheme.onSurfaceVariant))
+                      ]))));
+        })
+      ]);
+    }
+
+    return Padding(
+        padding: const EdgeInsets.only(top: 18),
+        child:
+            Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 10,
+              children: [
+                Text('Run samples  ·  ${current.$1.toStringAsFixed(1)} s',
+                    style: theme.textTheme.titleMedium),
+                Text('Hover or tap either chart to inspect the same window.',
+                    style: theme.textTheme.bodySmall),
+              ]),
+          const SizedBox(height: 12),
+          LayoutBuilder(builder: (context, c) {
+            final first = track('Throughput', 0, 'ops/s');
+            final second = track(latency ? 'P95 latency' : 'Bandwidth', 1,
+                latency ? 'ms' : 'MiB/s');
+            return c.maxWidth > 680
+                ? Row(children: [
+                    Expanded(child: first),
+                    const SizedBox(width: 24),
+                    Expanded(child: second)
+                  ])
+                : Column(children: [first, const SizedBox(height: 12), second]);
+          })
+        ]));
   }
 }

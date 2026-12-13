@@ -37,7 +37,7 @@ import (
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
-const engineVersion = "2.4.1"
+const engineVersion = "2.4.2"
 
 var supportedMethods = []string{
 	"health", "getCapabilities", "testProfile", "listBuckets",

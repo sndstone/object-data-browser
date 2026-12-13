@@ -37,7 +37,7 @@ from typing import Any
 from urllib.parse import quote, urlparse, parse_qsl
 
 
-ENGINE_VERSION = "2.4.1"
+ENGINE_VERSION = "2.4.2"
 
 # Serialize every write to stdout so transferProgress events emitted from worker
 # threads never interleave with request/response lines.

@@ -47,13 +47,16 @@ class _DesktopLikeService extends MockEngineService
   }
 }
 
-Future<ConformanceReport> _report({List<String> engines = const ['python', 'go']}) async {
+Future<ConformanceReport> _report(
+    {List<String> engines = const ['python', 'go']}) async {
   final runs = <ConformanceEngineRun>[];
   for (final engine in engines) {
     runs.add(await S3ConformanceSuite(
       executor: FakeExecutor(
           engineId: engine,
-          ops: engine == 'go' ? ({...allConformanceOps}..remove('ListObjects')) : null),
+          ops: engine == 'go'
+              ? ({...allConformanceOps}..remove('ListObjects'))
+              : null),
       config: const ConformanceConfig(baseBucketName: 'odb-layout'),
       endpoint: const ConformanceEndpoint(
           endpointUrl: 'https://s3.conformance.example',
@@ -65,7 +68,8 @@ Future<ConformanceReport> _report({List<String> engines = const ['python', 'go']
   }
   return ConformanceReport(
       id: 'layout',
-      config: ConformanceConfig(baseBucketName: 'odb-layout', engineIds: engines),
+      config:
+          ConformanceConfig(baseBucketName: 'odb-layout', engineIds: engines),
       profileName: _profile.name,
       startedAt: DateTime(2026, 11, 22))
     ..engines.addAll(runs);
@@ -169,8 +173,8 @@ void main() {
     addTearDown(controller.dispose);
     await controller.initialize();
     expect(controller.conformance.available, isFalse);
-    await tester.pumpWidget(
-        MaterialApp(home: Scaffold(body: BenchmarkWorkspace(controller: controller))));
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(body: BenchmarkWorkspace(controller: controller))));
     await tester.pump();
     expect(find.byKey(const ValueKey('benchmark-mode-selector')), findsNothing);
     expect(find.text('S3 API conformance'), findsNothing);
@@ -202,7 +206,8 @@ void main() {
     await tester.tap(find.text('S3 API conformance'));
     await tester.pumpAndSettle();
 
-    expect(controller.conformance.config.engineIds, isNot(contains('rust-raw')));
+    expect(
+        controller.conformance.config.engineIds, isNot(contains('rust-raw')));
     expect(controller.conformance.config.engineIds, isNotEmpty);
 
     await tester.scrollUntilVisible(
@@ -216,7 +221,8 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('conformance-select-all')));
     await tester.pump();
-    expect(controller.conformance.config.engineIds, isNot(contains('rust-raw')));
+    expect(
+        controller.conformance.config.engineIds, isNot(contains('rust-raw')));
     expect(
       controller.conformance.config.engineIds,
       containsAll(['python', 'go', 'rust', 'java']),
@@ -224,7 +230,8 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
-  test('live status streams into displayReport and Compatibility matrix during a run',
+  test(
+      'live status streams into displayReport and Compatibility matrix during a run',
       () async {
     final service = _DesktopLikeService();
     final gate = Completer<void>();
@@ -324,12 +331,22 @@ void main() {
         expect(tester.takeException(), isNull);
         _checkText(tester, checkSize: scale == 100);
 
+        if (size.width >= 1000) {
+          expect(
+            tester.getCenter(find.text('Setup & run')).dy,
+            moreOrLessEquals(
+              tester.getCenter(find.text('Compatibility matrix')).dy,
+              epsilon: 1,
+            ),
+          );
+        }
         controller.conformance.history.insert(0, report);
         controller.conformance.select(report);
         await tester.pump();
         await tester.tap(find.text('Results (2)'));
         await tester.pumpAndSettle();
-        expect(find.text('python · fake-sdk 1.0'), findsOneWidget);
+        expect(find.text('Python SDK checks'), findsOneWidget);
+        expect(find.textContaining('fake-sdk 1.0'), findsOneWidget);
         await tester.scrollUntilVisible(
             find.byKey(const ValueKey('conformance-check-bucket.create')), 300,
             scrollable: find
@@ -361,12 +378,15 @@ void main() {
                 of: find.byKey(const ValueKey('conformance-matrix-list')),
                 matching: find.byType(Scrollable))
             .first;
-        await tester.scrollUntilVisible(
-            find.byKey(const ValueKey('conformance-matrix-filter-diff')), 200,
+        final differences =
+            find.byKey(const ValueKey('conformance-matrix-filter-diff'));
+        await tester.scrollUntilVisible(differences, 200,
             scrollable: matrixScrollable);
-        await tester
-            .tap(find.byKey(const ValueKey('conformance-matrix-filter-diff')));
+        await tester.ensureVisible(differences);
         await tester.pumpAndSettle();
+        await tester.tap(differences);
+        await tester.pumpAndSettle();
+        expect(tester.widget<ChoiceChip>(differences).selected, isTrue);
         await tester.scrollUntilVisible(find.text('list.v1.delimiter'), 200,
             scrollable: matrixScrollable);
         expect(find.text('list.v1.delimiter'), findsOneWidget);

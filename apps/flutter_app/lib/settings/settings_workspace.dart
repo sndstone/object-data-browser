@@ -639,7 +639,7 @@ class _SettingsWorkspaceState extends State<SettingsWorkspace> {
                       _numberField(
                         label: 'Benchmark workers',
                         min: 1,
-                        max: 256,
+                        max: 64,
                         initialValue: settings.transferConcurrency,
                         onSubmitted: (value) => controller.updateSettings(
                           settings.copyWith(transferConcurrency: value),
@@ -743,7 +743,7 @@ class _SettingsWorkspaceState extends State<SettingsWorkspace> {
                         label: 'Data cache',
                         helper: 'Benchmark cache size in MB.',
                         min: 0,
-                        max: 2147483647,
+                        max: BenchmarkConfig.maxCacheMiB,
                         initialValue: settings.benchmarkDataCacheMb,
                         onSubmitted: (value) => controller.updateSettings(
                           settings.copyWith(benchmarkDataCacheMb: value),

@@ -1117,6 +1117,10 @@ class DeleteAllToolConfig {
 }
 
 class BenchmarkConfig {
+  // Match the worker pools used by the desktop benchmark engines.
+  static int workerLimit(String engineId) => engineId == 'python' ? 32 : 64;
+  static const int maxCacheMiB = 1024;
+
   const BenchmarkConfig({
     required this.profileId,
     required this.engineId,

@@ -100,6 +100,34 @@ void main() {
   });
   tearDown(() => c.dispose());
 
+  test('benchmark engine switch keeps only a verified target', () async {
+    c.engines = await e.listEngines();
+    c.activeTab = WorkspaceTab.benchmark;
+    c.benchmarkDraft = c.benchmarkDraft.copyWith(bucketName: bucket.name);
+    e.bucketRequest.complete([b, bucket]);
+    await c.setEngine('go');
+    expect(c.benchmarkDraft.bucketName, bucket.name);
+    expect(c.buckets, [b, bucket]);
+    expect(c.objects, isEmpty);
+    expect(c.selectedBucket, isNull);
+    expect(e.requests, isEmpty);
+  });
+
+  test('benchmark does not silently switch to another bucket', () async {
+    c.engines = await e.listEngines();
+    c.activeTab = WorkspaceTab.settings;
+    c.benchmarkDraft = c.benchmarkDraft.copyWith(bucketName: bucket.name);
+    await c.setEngine('go');
+    expect(e.requestedProfiles, isEmpty);
+    e.bucketRequest.complete([b]);
+    await c.selectTab(WorkspaceTab.benchmark);
+    expect(c.buckets, [b]);
+    expect(c.benchmarkDraft.bucketName, isEmpty);
+    await c.startBenchmark();
+    expect(c.benchmarkRun, isNull);
+    expect(c.bannerMessage, contains('Select a benchmark bucket'));
+  });
+
   test('a stale row cannot select the same key in a different bucket',
       () async {
     e.firstPage = page('same.txt');

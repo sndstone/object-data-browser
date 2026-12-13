@@ -332,7 +332,8 @@ class AppController extends ChangeNotifier {
       workloadType: 'mixed',
       deleteMode: 'multi-object-post',
       objectSizes: const [65536, 1048576, 8388608],
-      concurrentThreads: initialSettings.transferConcurrency,
+      concurrentThreads: initialSettings.transferConcurrency.clamp(
+          1, BenchmarkConfig.workerLimit(initialSettings.defaultEngineId)),
       testMode: 'duration',
       operationCount: 50000,
       durationSeconds: 60,
@@ -343,11 +344,14 @@ class AppController extends ChangeNotifier {
       objectCount: 4096,
       connectTimeoutSeconds: initialSettings.connectTimeoutSeconds,
       readTimeoutSeconds: initialSettings.readTimeoutSeconds,
-      maxAttempts: math.max(1, initialSettings.safeRetries - 1),
-      maxPoolConnections: math.max(initialSettings.maxPoolConnections * 2, 512),
-      dataCacheMb: initialSettings.benchmarkDataCacheMb,
-      csvOutputPath: '${initialSettings.tempPath}/benchmark-results.csv',
-      jsonOutputPath: '${initialSettings.tempPath}/benchmark-results.json',
+      maxAttempts: initialSettings.safeRetries,
+      maxPoolConnections: initialSettings.maxPoolConnections,
+      dataCacheMb: initialSettings.benchmarkDataCacheMb
+          .clamp(0, BenchmarkConfig.maxCacheMiB),
+      csvOutputPath:
+          '${initialSettings.tempPath}${Platform.pathSeparator}benchmark-results.csv',
+      jsonOutputPath:
+          '${initialSettings.tempPath}${Platform.pathSeparator}benchmark-results.json',
       logFilePath: initialSettings.benchmarkLogPath,
       debugMode: initialSettings.benchmarkDebugMode,
       reducedLogging: true,
@@ -432,6 +436,9 @@ class AppController extends ChangeNotifier {
   int _listingGeneration = 0;
   final _listing = ListingState();
   bool _deferredBrowserRefresh = false;
+  String? _pendingBenchmarkBucket;
+  // Keep the requested count when switching temporarily to a smaller pool.
+  int? _requestedBenchmarkWorkers;
   int _connectionRevision = 0;
   int _capabilityRequest = 0;
   int _filterRequest = 0;
@@ -490,6 +497,7 @@ class AppController extends ChangeNotifier {
 
   void _changeConnection(EndpointProfile? profile) {
     _deferredBrowserRefresh = false;
+    _pendingBenchmarkBucket = null;
     _connectionRevision++;
     _capabilityRequest++;
     _supersedeReads(const [
@@ -865,7 +873,11 @@ class AppController extends ChangeNotifier {
           : availableEngines.isNotEmpty
               ? availableEngines.first.id
               : preferredEngineId;
-      benchmarkDraft = benchmarkDraft.copyWith(engineId: activeEngineId);
+      benchmarkDraft = benchmarkDraft.copyWith(
+        engineId: activeEngineId,
+        concurrentThreads: settings.transferConcurrency
+            .clamp(1, BenchmarkConfig.workerLimit(activeEngineId)),
+      );
       _addEvent(
         level: 'INFO',
         category: 'Engine',
@@ -940,8 +952,12 @@ class AppController extends ChangeNotifier {
       }
     }
     activeTab = tab;
+    if (tab == WorkspaceTab.benchmark && _pendingBenchmarkBucket != null) {
+      await _refreshBenchmarkTargets();
+    }
     if (tab == WorkspaceTab.browser && _deferredBrowserRefresh) {
       _deferredBrowserRefresh = false;
+      _pendingBenchmarkBucket = null;
       final revision = _connectionRevision;
       await _guard('Capabilities', refreshCapabilities);
       if (revision == _connectionRevision && activeTab == tab) {
@@ -982,14 +998,50 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  // Changing engines outside the browser clears its listing. Verify the
+  // benchmark target without starting object listings or bucket admin reads.
+  Future<void> _refreshBenchmarkTargets() async {
+    final profile = selectedProfile;
+    final previous = _pendingBenchmarkBucket;
+    if (profile == null || previous == null || !supportsProfile(profile)) {
+      return;
+    }
+    final revision = _connectionRevision;
+    bool current() =>
+        revision == _connectionRevision &&
+        _pendingBenchmarkBucket == previous &&
+        activeTab == WorkspaceTab.benchmark;
+    await _guard('Capabilities', refreshCapabilities);
+    if (!current() || !profileCapability('benchmark')) return;
+    await _guard('Benchmark', () async {
+      final targets = await _awaitListing(() => _engineService.listBuckets(
+          engineId: activeEngineId, profile: profile));
+      if (!current()) return;
+      _pendingBenchmarkBucket = null;
+      buckets = targets;
+      benchmarkDraft = benchmarkDraft.copyWith(
+        bucketName:
+            targets.any((bucket) => bucket.name == previous) ? previous : '',
+      );
+      notifyListeners();
+    });
+  }
+
   Future<void> setEngine(String engineId) async {
     _cancelTextPreview();
     final shouldRefreshBrowserData = activeTab == WorkspaceTab.browser;
     if (engineId != activeEngineId || isBusy('set-engine')) {
+      final previous = _pendingBenchmarkBucket ?? benchmarkDraft.bucketName;
+      final workers =
+          _requestedBenchmarkWorkers ?? settings.transferConcurrency;
       activeEngineId = engineId;
       _changeConnection(selectedProfile);
+      benchmarkDraft = benchmarkDraft.copyWith(
+          concurrentThreads:
+              workers.clamp(1, BenchmarkConfig.workerLimit(engineId)));
       _deferredBrowserRefresh =
           !shouldRefreshBrowserData && selectedProfile != null;
+      if (_deferredBrowserRefresh) _pendingBenchmarkBucket = previous;
     }
     final revision = _connectionRevision;
     await _runBusy(
@@ -1011,6 +1063,8 @@ class AppController extends ChangeNotifier {
         }
         if (shouldRefreshBrowserData && selectedProfile != null) {
           await refreshBuckets();
+        } else if (activeTab == WorkspaceTab.benchmark) {
+          await _refreshBenchmarkTargets();
         }
         await _persistState();
         notifyListeners();
@@ -3305,10 +3359,14 @@ class AppController extends ChangeNotifier {
     }
     _syncPerformanceOptions();
     _syncDiagnosticsOptions();
+    if (previous.transferConcurrency != value.transferConcurrency) {
+      _requestedBenchmarkWorkers = null;
+    }
     benchmarkDraft = benchmarkDraft.copyWith(
       concurrentThreads:
           previous.transferConcurrency != value.transferConcurrency
               ? value.transferConcurrency
+                  .clamp(1, BenchmarkConfig.workerLimit(activeEngineId))
               : null,
       connectTimeoutSeconds:
           previous.connectTimeoutSeconds != value.connectTimeoutSeconds
@@ -3325,7 +3383,7 @@ class AppController extends ChangeNotifier {
               ? value.maxPoolConnections
               : null,
       dataCacheMb: previous.benchmarkDataCacheMb != value.benchmarkDataCacheMb
-          ? value.benchmarkDataCacheMb
+          ? value.benchmarkDataCacheMb.clamp(0, BenchmarkConfig.maxCacheMiB)
           : null,
       csvOutputPath: previous.tempPath != value.tempPath
           ? '${value.tempPath}${Platform.pathSeparator}benchmark-results.csv'
@@ -3716,6 +3774,9 @@ class AppController extends ChangeNotifier {
   }
 
   void updateBenchmarkDraft(BenchmarkConfig value) {
+    if (benchmarkDraft.concurrentThreads != value.concurrentThreads) {
+      _requestedBenchmarkWorkers = value.concurrentThreads;
+    }
     benchmarkDraft = value;
     notifyListeners();
   }
@@ -3826,20 +3887,22 @@ class AppController extends ChangeNotifier {
     if (targetRun == null) {
       return;
     }
-    final export = await _engineService.exportBenchmarkResults(
-      runId: targetRun.id,
-      format: format,
-    );
-    bannerMessage =
-        'Benchmark ${targetRun.id} export prepared for ${export.path}.';
-    _addEvent(
-      level: 'INFO',
-      category: 'Benchmark',
-      message:
-          'Prepared $format export for benchmark ${targetRun.id} to ${export.path}.',
-      source: 'benchmark',
-    );
-    notifyListeners();
+    await _guard('Benchmark', () async {
+      final export = await _engineService.exportBenchmarkResults(
+        runId: targetRun.id,
+        format: format,
+      );
+      bannerMessage =
+          'Benchmark ${targetRun.id} export prepared for ${export.path}.';
+      _addEvent(
+        level: 'INFO',
+        category: 'Benchmark',
+        message:
+            'Prepared $format export for benchmark ${targetRun.id} to ${export.path}.',
+        source: 'benchmark',
+      );
+      notifyListeners();
+    });
   }
 
   Future<File?> exportProfilesToPath(String path) async {

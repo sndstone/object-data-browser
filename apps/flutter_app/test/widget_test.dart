@@ -1146,6 +1146,70 @@ void main() {
     expect(find.text('Jobs'), findsWidgets);
   });
 
+  testWidgets('benchmark presets submit worker counts supported by each engine',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(1440, 960));
+    final controller = await _buildController();
+    addTearDown(controller.dispose);
+    controller.activeTab = WorkspaceTab.benchmark;
+    await tester.pumpWidget(ListenableBuilder(
+        listenable: controller, builder: (_, __) => _benchmarkApp(controller)));
+    await tester.pumpAndSettle();
+    for (final engine in ['rust', 'rust-raw', 'java', 'go', 'python']) {
+      await controller.setEngine(engine);
+      await tester.pumpAndSettle();
+      for (final id in [
+        'quick-check',
+        'standard',
+        'throughput-stress',
+        'iops-stress'
+      ]) {
+        final chip = find.byKey(ValueKey('benchmark-preset-$id'));
+        await tester.tap(chip);
+        await tester.pumpAndSettle();
+        final expected = id == 'quick-check'
+            ? 16
+            : engine == 'python'
+                ? 32
+                : 64;
+        final preset = tester.widget<ChoiceChip>(chip);
+        expect(preset.selected, isTrue);
+        expect(preset.tooltip, contains('$expected threads'));
+        expect(controller.benchmarkDraft.concurrentThreads, expected);
+        expect(controller.benchmarkDraft.engineId, engine);
+        expect(controller.benchmarkDraft.bucketName, 'benchmark-scratch');
+      }
+    }
+  });
+
+  testWidgets('a cached thread field cannot override the new engine limit',
+      (tester) async {
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.binding.setSurfaceSize(const Size(1440, 960));
+    final controller = await _buildController();
+    addTearDown(controller.dispose);
+    controller.activeTab = WorkspaceTab.benchmark;
+    await tester.pumpWidget(ListenableBuilder(
+        listenable: controller, builder: (_, __) => _benchmarkApp(controller)));
+    await tester.pumpAndSettle();
+    final threads = find.byKey(const ValueKey('benchmark-field-threads'));
+    await tester.scrollUntilVisible(threads, 200,
+        scrollable: find.descendant(
+            of: find.byType(ListView), matching: find.byType(Scrollable)).first);
+    await tester.enterText(threads, '60');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('History').first);
+    await tester.pumpAndSettle();
+    await controller.setEngine('python');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Start benchmark'));
+    await tester.pumpAndSettle();
+    expect(controller.capturedBenchmarkStartConfig?.concurrentThreads, 32);
+    await controller.setEngine('rust');
+    expect(controller.benchmarkDraft.concurrentThreads, 60);
+  });
+
   testWidgets('benchmark engine switch does not trigger browser listing status',
       (
     WidgetTester tester,

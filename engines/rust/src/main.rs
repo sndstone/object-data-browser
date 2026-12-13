@@ -64,7 +64,7 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-const ENGINE_VERSION: &str = "2.4.1";
+const ENGINE_VERSION: &str = "2.4.2";
 
 const SUPPORTED_METHODS: &[&str] = &[
     "health",

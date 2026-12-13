@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.4.2 (Build 7) — Benchmark details and run comparison
+
+- Compare two runs in History. See which settings changed and whether a stopped run contains only partial results.
+- Inspect throughput and latency over time alongside per-operation percentiles, object sizes and checksum results. Export results as CSV or JSON.
+- Restore workload defaults and validate thread counts against each desktop engine’s limits before starting a run.
+- Review S3 conformance checks by phase, filter the compatibility matrix to differences and see the cleanup outcome.
+- Reduce benchmark scheduling, payload preparation and reporting overhead in the Go, Java, Python and both Rust engines.
+- Improve transfer controls and keep bucket listings aligned with the selected connection when switching profiles.
+
 ## 2.4.1 (Build 6) — Transfer cancellation and object administration
 
 - Cancel uploads and downloads from Jobs. Queued files stop, and the active transfer reports its final outcome after cleanup.

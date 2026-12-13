@@ -11,3 +11,17 @@ String sizeLatencyField(String metric) => switch (metric) {
       'p99' => 'p99LatencyMs',
       _ => 'avgLatencyMs',
     };
+
+/// Preserve exact byte counts when a size is not a whole binary unit.
+String formatBenchmarkSize(int bytes) {
+  for (final (factor, unit) in [
+    (1 << 30, 'GiB'),
+    (1 << 20, 'MiB'),
+    (1 << 10, 'KiB')
+  ]) {
+    if (bytes >= factor && bytes % factor == 0) {
+      return '${bytes ~/ factor} $unit';
+    }
+  }
+  return '$bytes B';
+}

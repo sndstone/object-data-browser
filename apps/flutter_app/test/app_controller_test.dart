@@ -229,6 +229,43 @@ const _secondProfile = EndpointProfile(
 );
 
 void main() {
+  test('benchmark settings survive restart without changing the draft',
+      () async {
+    final controller = AppController(
+        engineService: MockEngineService(),
+        initialSettings: _settings,
+        initialProfiles: const [_profile]);
+    addTearDown(controller.dispose);
+    final initial = controller.benchmarkDraft;
+    expect(initial.maxAttempts, 3);
+    expect(initial.maxPoolConnections, 200);
+    expect(initial.concurrentThreads, 8);
+    expect(initial.objectSizes, [65536, 1048576, 8388608]);
+    expect(initial.testMode, 'duration');
+    expect(initial.durationSeconds, 60);
+    expect(initial.workloadType, 'mixed');
+    final saved = _settings.copyWith(
+        safeRetries: 7,
+        maxPoolConnections: 145,
+        benchmarkDataCacheMb: 128,
+        transferConcurrency: 18,
+        tempPath: '/scratch');
+    await controller.updateSettings(saved);
+    final restarted = AppController(
+        engineService: MockEngineService(),
+        initialSettings: saved,
+        initialProfiles: const [_profile]);
+    addTearDown(restarted.dispose);
+    final a = controller.benchmarkDraft;
+    final b = restarted.benchmarkDraft;
+    expect(b.maxAttempts, a.maxAttempts);
+    expect(b.maxPoolConnections, a.maxPoolConnections);
+    expect(b.concurrentThreads, a.concurrentThreads);
+    expect(b.dataCacheMb, a.dataCacheMb);
+    expect(b.csvOutputPath, a.csvOutputPath);
+    expect(b.jsonOutputPath, a.jsonOutputPath);
+  });
+
   test('unrelated settings preserve all benchmark draft overrides', () async {
     final controller = AppController(
         engineService: MockEngineService(),

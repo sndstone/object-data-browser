@@ -116,7 +116,7 @@ abstract class MobileEngineService
           id: value['id'] as String? ?? platform.name,
           label: value['label'] as String? ?? '${platform.label} Engine',
           language: value['language'] as String? ?? 'native',
-          version: value['version'] as String? ?? '2.4.1',
+          version: value['version'] as String? ?? '2.4.2',
           available: value['available'] as bool? ?? true,
           desktopSupported: false,
           mobileSupported: true,

@@ -1,6 +1,6 @@
 # Backend Feature Matrix
 
-This guide covers the 2.4.1 source tree. Desktop transfers use the selected engine. Some advanced administration operations use the bundled Python adapter. Android and iOS share REST and benchmark implementations with native bridges for health and basic S3 connection and listing operations.
+This guide covers the 2.4.2 source tree. Desktop transfers use the selected engine. Some advanced administration operations use the bundled Python adapter. Android and iOS share REST and benchmark implementations with native bridges for health and basic S3 connection and listing operations.
 
 Throughout the tables, **Rust** means the **Rust AWS SDK Engine**. The separate [Rust Raw HTTP Engine](rust-raw-engine.md) supports S3-compatible and AWS S3 profiles with static credentials and an optional session token. It supports SSE-S3 writes, multipart transfers and benchmarks. It excludes Azure, native GCS, client-side encryption and interactive transfer controls. Its benchmark controls are separate.
 
@@ -105,6 +105,8 @@ Transfer notes:
 - Users can disable automatic sizing and supply the manual upload part size in Settings. The manual value also remains the download range size.
 
 ## Benchmark Features
+
+In History, select two runs to compare throughput and P95 latency. Review the settings differences before interpreting the changes. The detailed view shows latency percentiles by operation alongside throughput and latency over time.
 
 | Feature | Python | Go | Rust | Java | Android | iOS | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
