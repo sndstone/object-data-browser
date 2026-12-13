@@ -73,21 +73,36 @@ class _AppFormDialogState<T> extends State<AppFormDialog<T>> {
   }
 
   Future<void> _submit() async {
-    if (_busy || !widget.valid) return;
+    if (_busy || _confirming || !widget.valid) return;
+    final focus = FocusManager.instance.primaryFocus;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
       final value = widget.value();
+      focus?.unfocus();
       await widget.onSave?.call(value);
       if (mounted) Navigator.pop(context, value);
     } catch (error) {
-      if (mounted) setState(() => _error = DiagnosticSafety.text('$error'));
+      if (mounted) {
+        setState(() => _error = DiagnosticSafety.text('$error'));
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted &&
+              !_busy &&
+              focus?.context != null &&
+              focus!.canRequestFocus) {
+            focus.requestFocus();
+          }
+        });
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
+
+  Widget _editable(Widget child) => ExcludeFocus(
+      excluding: _busy, child: AbsorbPointer(absorbing: _busy, child: child));
 
   Widget get _submitContent => _busy
       ? const SizedBox(
@@ -156,8 +171,7 @@ class _AppFormDialogState<T> extends State<AppFormDialog<T>> {
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              AbsorbPointer(
-                                  absorbing: _busy, child: widget.child),
+                              _editable(widget.child),
                               if (_error != null)
                                 Padding(
                                     padding: const EdgeInsets.only(top: 16),
@@ -191,8 +205,7 @@ class _AppFormDialogState<T> extends State<AppFormDialog<T>> {
                           overflowSpacing: 8,
                           alignment: MainAxisAlignment.end,
                           children: [
-                            ...widget.extraActions.map((action) =>
-                                AbsorbPointer(absorbing: _busy, child: action)),
+                            ...widget.extraActions.map(_editable),
                             TextButton(
                                 onPressed: _busy ? null : _cancel,
                                 child: const Text('Cancel')),

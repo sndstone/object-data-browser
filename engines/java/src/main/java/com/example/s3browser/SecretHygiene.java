@@ -42,7 +42,7 @@ final class SecretHygiene implements AutoCloseable {
 
     static boolean sensitive(String field) {
         String lower = field.toLowerCase(Locale.ROOT);
-        return lower.equals("filename") || keyField(lower) || lower.contains("authorization")
+        return lower.equals("filename") || keyFieldLower(lower) || lower.contains("authorization")
             || lower.contains("secret") || lower.contains("access-key")
             || (lower.contains("token") && !paginationCursor(lower));
     }
@@ -55,7 +55,10 @@ final class SecretHygiene implements AutoCloseable {
     }
 
     private static boolean keyField(String field) {
-        String lower = field.toLowerCase(Locale.ROOT);
+        return keyFieldLower(field.toLowerCase(Locale.ROOT));
+    }
+
+    private static boolean keyFieldLower(String lower) {
         return lower.equals("filekey") || lower.equals("customerkey") || lower.equals("x-amz-server-side-encryption-customer-key")
             || lower.equals("x-amz-copy-source-server-side-encryption-customer-key") || lower.equals("x-ms-encryption-key");
     }
@@ -71,7 +74,7 @@ final class SecretHygiene implements AutoCloseable {
 
     /** Response data: hides active key values only and never rewrites by pattern. */
     private static String values(String text) {
-        if (text == null) return null;
+        if (text == null || ACTIVE.isEmpty()) return text;
         for (String key : ACTIVE.keySet()) text = text.replace(key, "[REDACTED]");
         return text;
     }
@@ -92,14 +95,23 @@ final class SecretHygiene implements AutoCloseable {
     }
 
     static Object clean(Object value) {
+        if (value == null || value instanceof Number || value instanceof Boolean) return value;
+        if (value instanceof String text) return values(text);
         if (value instanceof JsonNode node) return clean(node);
         if (value instanceof Map<?, ?> map) {
-            Map<String, Object> copy = new LinkedHashMap<>();
-            map.forEach((key, item) -> copy.put(String.valueOf(key), sensitive(String.valueOf(key)) ? "[REDACTED]" : clean(item)));
+            Map<String, Object> copy = new LinkedHashMap<>(Math.max(16, (map.size() * 4) / 3 + 1));
+            for (Map.Entry<?, ?> entry : map.entrySet()) {
+                String key = String.valueOf(entry.getKey());
+                copy.put(key, sensitive(key) ? "[REDACTED]" : clean(entry.getValue()));
+            }
             return copy;
         }
-        if (value instanceof Collection<?> list) return list.stream().map(SecretHygiene::clean).toList();
-        return value instanceof String text ? values(text) : value;
+        if (value instanceof Collection<?> list) {
+            List<Object> copy = new ArrayList<>(list.size());
+            for (Object item : list) copy.add(clean(item));
+            return copy;
+        }
+        return value;
     }
 
     // The distribution has no SLF4J logging backend. Also disable the JDK/optional simple

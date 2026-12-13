@@ -1,7 +1,7 @@
 use super::*;
 use crate::benchmark_backend::{self, Client};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -22,6 +22,10 @@ pub(super) enum BenchmarkTaskKind {
 pub(super) struct BenchmarkTask {
     order: usize,
     pub(super) kind: BenchmarkTaskKind,
+    // Planning may look ahead. Only submitted work advances the saved cursor.
+    next_size: usize,
+    next_active: usize,
+    next_object: u64,
 }
 
 pub(super) struct DeleteOutcome {
@@ -155,7 +159,8 @@ impl BenchmarkOwner {
     }
 
     fn publish(&self, state: &Value) {
-        self.control.lock().unwrap().published = public_benchmark_state(state);
+        let snapshot = public_benchmark_state(state);
+        self.control.lock().unwrap().published = snapshot;
     }
 
     fn settle_controls(&self, state: &mut Value) -> Result<(), SidecarError> {
@@ -562,6 +567,31 @@ async fn materialize_benchmark_state(
         let client = benchmark_backend::build(&profile, resources.metrics.clone()).await?;
         let previous_errors = resources.metrics.errors.load(AtomicOrdering::Relaxed);
         let previous_retries = resources.metrics.retries.load(AtomicOrdering::Relaxed);
+        let writes_only = config.get("workloadType").and_then(Value::as_str) == Some("write-only");
+        // The index is local to this tick. Mixed batches can delete and reorder keys.
+        let mut positions = writes_only.then(|| {
+            state["activeObjects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter_map(|(i, item)| Some((item["key"].as_str()?.to_owned(), i)))
+                .collect::<HashMap<_, _>>()
+        });
+        // Pure writes reserve distinct targets. Mixed workloads still reconcile
+        // each batch before choosing dependent reads and deletes.
+        // Cap lookahead to 16 rounds or 512 descriptors. Payloads are
+        // allocated only when a worker is free, never for the whole window.
+        let window = if writes_only {
+            (parallelism * 16).min(512)
+        } else {
+            parallelism
+        };
+        let dispatch_budget = if test_mode == "operation-count" {
+            execution_budget_seconds
+        } else {
+            execution_budget_seconds.min(duration_seconds as f64 - active_elapsed)
+        };
         while call_started.elapsed().as_secs_f64() < execution_budget_seconds {
             // Pause/stop acknowledge immediately; already dispatched work settles
             // before applying the control, with no additional batch dispatched.
@@ -586,15 +616,18 @@ async fn materialize_benchmark_state(
             } else {
                 usize::MAX
             };
-            let task_count = parallelism.min(remaining_operations.max(1));
-            let tasks = plan_benchmark_batch(&mut state, task_count, remaining_operations);
+            let task_count = window.min(remaining_operations);
+            let tasks = plan_benchmark_batch(&state, task_count, remaining_operations);
             if tasks.is_empty() {
                 break;
             }
             match execute_benchmark_batch(
                 &tasks,
                 &client,
-                &state,
+                &mut state,
+                parallelism,
+                owner,
+                dispatch_budget,
                 call_started,
                 call_base_elapsed_ms,
                 resources.clone(),
@@ -602,7 +635,12 @@ async fn materialize_benchmark_state(
             .await
             {
                 Ok((results, failure)) => {
-                    apply_benchmark_batch_results(&mut state, results, &resources)?;
+                    apply_benchmark_batch_results(
+                        &mut state,
+                        results,
+                        &resources,
+                        positions.as_mut(),
+                    )?;
                     if let Some(error) = failure {
                         state["status"] = json!("failed");
                         state["completedAt"] = json!(now_iso());
@@ -686,7 +724,20 @@ async fn materialize_benchmark_state(
 }
 
 pub(super) fn persist_benchmark_outputs(state: &Value) -> Result<(), SidecarError> {
-    let state = secret_hygiene::value(state.clone());
+    // The incremental CSV already contains every completed record. Avoid
+    // materializing and sanitizing a second copy of the full checkpoint.
+    let mut output = json!({
+        "config": &state["config"],
+        "resultSummary": &state["resultSummary"],
+        "liveLog": &state["liveLog"],
+    });
+    let csv = state["config"]["csvOutputPath"]
+        .as_str()
+        .unwrap_or("benchmark-results.csv");
+    if !Path::new(csv).exists() {
+        output["history"] = state["history"].clone();
+    }
+    let state = secret_hygiene::value(output);
     let config = state["config"].as_object().cloned().unwrap_or_default();
     let csv_path = config
         .get("csvOutputPath")
@@ -710,7 +761,10 @@ pub(super) fn persist_benchmark_outputs(state: &Value) -> Result<(), SidecarErro
         }
     }
 
-    let history = state["history"].as_array().cloned().unwrap_or_default();
+    let history = state["history"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut csv =
         vec!["second,operation,operationCount,latencyMs,sizeBytes,bytesTransferred,success,checksumState,key".to_string()];
     for record in history {
@@ -718,7 +772,7 @@ pub(super) fn persist_benchmark_outputs(state: &Value) -> Result<(), SidecarErro
             "{},{},{},{:.1},{},{},true,{},{}",
             record["second"].as_i64().unwrap_or(0),
             record["operation"].as_str().unwrap_or_default(),
-            benchmark_operation_count(&record),
+            benchmark_operation_count(record),
             record["latencyMs"].as_f64().unwrap_or(0.0),
             record["sizeBytes"].as_i64().unwrap_or(0),
             record["bytesTransferred"].as_i64().unwrap_or(0),
@@ -726,7 +780,7 @@ pub(super) fn persist_benchmark_outputs(state: &Value) -> Result<(), SidecarErro
             record["key"].as_str().unwrap_or_default(),
         ));
     }
-    if !Path::new(csv_path).exists() {
+    if state.get("history").is_some() && !Path::new(csv_path).exists() {
         fs::write(csv_path, csv.join("\n") + "\n")
             .map_err(|error| SidecarError::new("engine_unavailable", error.to_string()))?;
     }
@@ -833,13 +887,15 @@ fn benchmark_profile_value(profile_value: &Value, config: &Map<String, Value>) -
 }
 
 fn append_benchmark_log(state: &mut Value, line: &str) {
-    let mut lines: Vec<Value> = state["liveLog"].as_array().cloned().unwrap_or_default();
+    if !state["liveLog"].is_array() {
+        state["liveLog"] = json!([]);
+    }
+    let lines = state["liveLog"].as_array_mut().unwrap();
     lines.push(Value::String(secret_hygiene::text(line)));
     if lines.len() > 60 {
         let start = lines.len() - 60;
-        lines = lines[start..].to_vec();
+        lines.drain(..start);
     }
-    state["liveLog"] = Value::Array(lines);
 }
 
 fn benchmark_size_list(config: &Map<String, Value>) -> Vec<usize> {
@@ -892,12 +948,14 @@ pub(super) fn benchmark_payload(
     bytes
 }
 
-fn percentile(values: &[f64], pct: f64) -> f64 {
-    if values.is_empty() {
+fn sort_latencies(values: &mut [f64]) {
+    values.sort_unstable_by(|a, b| a.total_cmp(b));
+}
+
+fn sorted_percentile(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
         return 0.0;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
     if sorted.len() == 1 {
         return sorted[0];
     }
@@ -1019,7 +1077,7 @@ fn benchmark_operation_for_slot(config: &Map<String, Value>, slot: usize) -> &'s
 }
 
 pub(super) fn plan_benchmark_batch(
-    state: &mut Value,
+    state: &Value,
     task_count: usize,
     remaining_operations: usize,
 ) -> Vec<BenchmarkTask> {
@@ -1030,11 +1088,18 @@ pub(super) fn plan_benchmark_batch(
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .max(1) as usize;
-    let mut available = state["activeObjects"]
+    let active = state["activeObjects"]
         .as_array()
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut active_count = available.len();
+    let mut active_count = active.len();
+    let mut available = if config.get("workloadType").and_then(Value::as_str) == Some("write-only")
+        && active_count.saturating_add(task_count) <= object_limit
+    {
+        Vec::new()
+    } else {
+        active.iter().collect::<Vec<_>>()
+    };
     let mut next_object = state["nextObjectIndex"].as_u64().unwrap_or(0);
     let mut next_size = state["nextSizeIndex"].as_u64().unwrap_or(0) as usize;
     let mut next_active = state["nextActiveIndex"].as_u64().unwrap_or(0) as usize;
@@ -1115,18 +1180,24 @@ pub(super) fn plan_benchmark_batch(
                 }
             }
         };
-        tasks.push(BenchmarkTask { order, kind });
+        tasks.push(BenchmarkTask {
+            order,
+            kind,
+            next_size,
+            next_active,
+            next_object,
+        });
     }
-    state["nextSizeIndex"] = json!(next_size);
-    state["nextActiveIndex"] = json!(next_active);
-    state["nextObjectIndex"] = json!(next_object);
     tasks
 }
 
 async fn execute_benchmark_batch(
     tasks: &[BenchmarkTask],
     client: &Client,
-    state: &Value,
+    state: &mut Value,
+    parallelism: usize,
+    owner: &BenchmarkOwner,
+    dispatch_budget: f64,
     call_started: Instant,
     call_base_elapsed_ms: f64,
     resources: Arc<benchmark_runtime::Resources>,
@@ -1152,34 +1223,49 @@ async fn execute_benchmark_batch(
         .unwrap_or("sha256")
         .to_string();
     let mut join_set = tokio::task::JoinSet::new();
-    for task in tasks.iter().cloned() {
-        let task_client = client.clone();
-        let task_bucket = bucket_name.clone();
-        let task_run_id = run_id.clone();
-        let checksum_algorithm = checksum_algorithm.clone();
-        let resources = resources.clone();
-        let secrets = secret_hygiene::SECRETS
-            .try_with(Clone::clone)
-            .unwrap_or_default();
-        join_set.spawn(secret_hygiene::SECRETS.scope(secrets, async move {
-            execute_benchmark_task(
-                task,
-                task_client,
-                task_bucket,
-                task_run_id,
-                random_data,
-                validate_checksum,
-                checksum_algorithm,
-                call_started,
-                call_base_elapsed_ms,
-                resources,
-            )
-            .await
-        }));
-    }
     let mut results = Vec::new();
     let mut failure = None;
-    while let Some(joined) = join_set.join_next().await {
+    let mut submitted = 0;
+    let mut draining = false;
+    loop {
+        while !draining && submitted < tasks.len() && join_set.len() < parallelism {
+            // Never reserve a slot after acknowledging a pause or stop. On
+            // failure collect already dispatched work but start no new work.
+            let control = owner.control.lock().unwrap();
+            if control.pending.is_some() || call_started.elapsed().as_secs_f64() >= dispatch_budget
+            {
+                draining = true;
+                break;
+            }
+            let task = tasks[submitted].clone();
+            submitted += 1;
+            let task_client = client.clone();
+            let task_bucket = bucket_name.clone();
+            let task_run_id = run_id.clone();
+            let checksum_algorithm = checksum_algorithm.clone();
+            let resources = resources.clone();
+            let secrets = secret_hygiene::SECRETS
+                .try_with(Clone::clone)
+                .unwrap_or_default();
+            join_set.spawn(secret_hygiene::SECRETS.scope(secrets, async move {
+                execute_benchmark_task(
+                    task,
+                    task_client,
+                    task_bucket,
+                    task_run_id,
+                    random_data,
+                    validate_checksum,
+                    checksum_algorithm,
+                    call_started,
+                    call_base_elapsed_ms,
+                    resources,
+                )
+                .await
+            }));
+        }
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
         match joined {
             Ok(Ok(result)) => results.push(result),
             Ok(Err(error)) => {
@@ -1193,6 +1279,14 @@ async fn execute_benchmark_batch(
                 }
             }
         }
+        if failure.is_some() {
+            draining = true;
+        }
+    }
+    if let Some(task) = tasks[..submitted].last() {
+        state["nextSizeIndex"] = json!(task.next_size);
+        state["nextActiveIndex"] = json!(task.next_active);
+        state["nextObjectIndex"] = json!(task.next_object);
     }
     results.sort_by(|left, right| {
         left.elapsed_ms
@@ -1267,26 +1361,38 @@ async fn execute_benchmark_task(
                     return Err(mapped);
                 }
             };
-            let pattern = validate_checksum
+            // Only reuse the expected digest for an identical fixed buffer.
+            // Every received byte is still hashed, including on mismatches.
+            let cached = if validate_checksum && !random_data && checksum_algorithm == "sha256" {
+                resources.fixed_sha256(size_bytes)
+            } else {
+                None
+            };
+            let pattern = (validate_checksum && cached.is_none())
                 .then(|| benchmark_runtime::pattern(&run_id, &key, size_bytes, random_data));
             let mut expected = Vec::new();
             let mut received = 0;
             let mut actual_hash = validate_checksum
                 .then(|| benchmark_runtime::SelectedDigest::new(&checksum_algorithm));
-            let mut expected_hash = validate_checksum
+            let mut expected_hash = pattern
+                .is_some()
                 .then(|| benchmark_runtime::SelectedDigest::new(&checksum_algorithm));
             while let Some(bytes) = body.next_chunk().await? {
+                if let Some(hash) = actual_hash.as_mut() {
+                    hash.update(&bytes);
+                }
                 if let Some(pattern) = &pattern {
                     expected.resize(bytes.len(), 0);
                     benchmark_runtime::fill(&mut expected, pattern, received);
-                    actual_hash.as_mut().unwrap().update(&bytes);
                     expected_hash.as_mut().unwrap().update(&expected);
                 }
                 received += bytes.len();
             }
             let checksum = actual_hash.map(benchmark_runtime::SelectedDigest::finish);
             let valid = received == size_bytes
-                && checksum == expected_hash.map(benchmark_runtime::SelectedDigest::finish);
+                && checksum
+                    == cached
+                        .or_else(|| expected_hash.map(benchmark_runtime::SelectedDigest::finish));
             Ok(BenchmarkTaskResult {
                 completed_at: now_iso(),
                 checksum,
@@ -1449,12 +1555,13 @@ fn apply_benchmark_batch_results(
     state: &mut Value,
     results: Vec<BenchmarkTaskResult>,
     resources: &benchmark_runtime::Resources,
+    mut positions: Option<&mut HashMap<String, usize>>,
 ) -> Result<(), SidecarError> {
     let reduced_logging = state["config"]["reducedLogging"].as_bool().unwrap_or(false);
-    let mut active_objects = state["activeObjects"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    let mut active_objects = match state["activeObjects"].take() {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
     let mut history = match state["history"].take() {
         Value::Array(items) => items,
         _ => Vec::new(),
@@ -1462,19 +1569,23 @@ fn apply_benchmark_batch_results(
     let mut completed_records = Vec::new();
     for result in results {
         if let Some((key, size_bytes)) = &result.upserted_object {
-            let mut updated = false;
-            for item in &mut active_objects {
-                if item["key"].as_str().unwrap_or_default() == key {
-                    item["sizeBytes"] = Value::from(*size_bytes as i64);
-                    updated = true;
-                    break;
+            let existing = match positions.as_ref() {
+                Some(index) => index.get(key).copied(),
+                None => active_objects
+                    .iter()
+                    .position(|item| item["key"].as_str() == Some(key.as_str())),
+            };
+            if let Some(i) = existing {
+                active_objects[i]["sizeBytes"] = json!(size_bytes);
+            } else {
+                if let Some(index) = positions.as_mut() {
+                    index.insert(key.clone(), active_objects.len());
                 }
-            }
-            if !updated {
                 active_objects.push(json!({"key": key, "sizeBytes": size_bytes}));
             }
         }
         if !result.removed_keys.is_empty() {
+            debug_assert!(positions.is_none());
             active_objects.retain(|item| {
                 let current_key = item["key"].as_str().unwrap_or_default();
                 !result.removed_keys.iter().any(|entry| entry == current_key)
@@ -1635,16 +1746,19 @@ fn append_benchmark_csv(
 
 pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
     let config_map = state["config"].as_object().cloned().unwrap_or_default();
-    let history = state["history"].as_array().cloned().unwrap_or_default();
+    let history = state["history"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut operations_by_type = Map::new();
     let mut checksum_stats = Map::new();
     checksum_stats.insert("validated_success".to_string(), Value::from(0));
     checksum_stats.insert("validated_failure".to_string(), Value::from(0));
     checksum_stats.insert("not_used".to_string(), Value::from(0));
     let mut latencies = Vec::new();
-    let mut windows: BTreeMap<i64, Vec<Value>> = BTreeMap::new();
+    let mut windows: BTreeMap<i64, Vec<&Value>> = BTreeMap::new();
     let mut size_latency: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
-    for record in &history {
+    for record in history {
         let operation = record["operation"].as_str().unwrap_or_default().to_string();
         let operation_count = benchmark_operation_count(record);
         operations_by_type.insert(
@@ -1675,12 +1789,13 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
         latencies.push(latency);
         let elapsed_ms = record["elapsedMs"].as_f64().unwrap_or(0.0).max(0.0);
         let second = ((elapsed_ms / 1000.0).floor() as i64).max(0) + 1;
-        windows.entry(second).or_default().push(record.clone());
+        windows.entry(second).or_default().push(record);
         let size = record["sizeBytes"].as_i64().unwrap_or(0);
         if size > 0 {
             size_latency.entry(size).or_default().push(latency);
         }
     }
+    sort_latencies(&mut latencies);
     let window_count = state["activeElapsedSeconds"]
         .as_f64()
         .unwrap_or(0.0)
@@ -1689,12 +1804,12 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
         .max(1.0) as i64;
     let throughput_series: Vec<Value> = ((window_count - 3599).max(1)..=window_count)
         .map(|second| {
-            let items = windows.get(&second).cloned().unwrap_or_default();
+            let items = windows.get(&second).into_iter().flatten();
             let mut operations = Map::new();
             let mut window_latencies = Vec::new();
             let mut bytes_per_second = 0i64;
             let mut ops_per_second = 0i64;
-            for item in &items {
+            for item in items {
                 let operation = item["operation"].as_str().unwrap_or_default().to_string();
                 let operation_count = benchmark_operation_count(item);
                 operations.insert(
@@ -1711,6 +1826,7 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
                 bytes_per_second += item["bytesTransferred"].as_i64().unwrap_or(0);
                 ops_per_second += operation_count;
             }
+            sort_latencies(&mut window_latencies);
             let exact = &state["throughputWindows"][second.to_string()];
             if exact.is_object() {
                 ops_per_second = exact["operationsCount"].as_i64().unwrap_or(0);
@@ -1723,7 +1839,7 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
                 "opsPerSecond": ops_per_second,
                 "bytesPerSecond": bytes_per_second,
                 "averageLatencyMs": if exact.is_object() { round1(exact["latencyMs"].as_f64().unwrap_or(0.0) / exact["records"].as_f64().unwrap_or(1.0).max(1.0)) } else { round1(mean_f64(&window_latencies)) },
-                "p95LatencyMs": round1(percentile(&window_latencies, 95.0)),
+                "p95LatencyMs": round1(sorted_percentile(&window_latencies, 95.0)),
                 "operations": operations,
             })
         })
@@ -1751,15 +1867,16 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
         })
         .collect();
     let size_latency_buckets: Vec<Value> = size_latency
-        .iter()
+        .iter_mut()
         .map(|(size_bytes, values)| {
+            sort_latencies(values);
             json!({
                 "sizeBytes": size_bytes,
                 "count": values.len(),
                 "avgLatencyMs": round1(mean_f64(values)),
-                "p50LatencyMs": round1(percentile(values, 50.0)),
-                "p95LatencyMs": round1(percentile(values, 95.0)),
-                "p99LatencyMs": round1(percentile(values, 99.0)),
+                "p50LatencyMs": round1(sorted_percentile(values, 50.0)),
+                "p95LatencyMs": round1(sorted_percentile(values, 95.0)),
+                "p99LatencyMs": round1(sorted_percentile(values, 99.0)),
             })
         })
         .collect();
@@ -1784,12 +1901,12 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
         "totalOperations": state["processedCount"].as_u64().unwrap_or(0),
         "operationsByType": state.get("totalOperationsByType").cloned().unwrap_or(Value::Object(operations_by_type)),
         "latencyPercentilesMs": {
-            "p50": round1(percentile(&latencies, 50.0)),
-            "p75": round1(percentile(&latencies, 75.0)),
-            "p90": round1(percentile(&latencies, 90.0)),
-            "p95": round1(percentile(&latencies, 95.0)),
-            "p99": round1(percentile(&latencies, 99.0)),
-            "p999": round1(percentile(&latencies, 99.9)),
+            "p50": round1(sorted_percentile(&latencies, 50.0)),
+            "p75": round1(sorted_percentile(&latencies, 75.0)),
+            "p90": round1(sorted_percentile(&latencies, 90.0)),
+            "p95": round1(sorted_percentile(&latencies, 95.0)),
+            "p99": round1(sorted_percentile(&latencies, 99.0)),
+            "p999": round1(sorted_percentile(&latencies, 99.9)),
         },
         "throughputSeries": throughput_series,
         "latencyTimeline": latency_timeline,
@@ -1816,4 +1933,115 @@ pub(super) fn benchmark_summary_from_state(state: &Value) -> Value {
             "sdkConnectionPoolLimitSupported": benchmark_backend::POOL_LIMIT_SUPPORTED,
         },
     })
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
+
+    async fn accept_put(listener: &TcpListener) -> TcpStream {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let headers = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        assert!(headers.starts_with("put "));
+        let len = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .unwrap()
+            .trim()
+            .parse::<usize>()
+            .unwrap();
+        socket.read_exact(&mut vec![0; len]).await.unwrap();
+        socket
+    }
+
+    async fn reply(mut stream: TcpStream, status: &str) {
+        stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nETag: \"test\"\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn writes_refill_independently_and_only_commit_dispatched_cursors() {
+        for fail in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let profile = json!({"id":"fixture","endpointType":"awsS3","region":"us-east-1",
+                "endpointUrl":format!("http://{}",listener.local_addr().unwrap()),"pathStyle":true,
+                "accessKey":"fixture","secretKey":"fixture","maxAttempts":1,"maxPoolConnections":8});
+            let mut state = json!({"id":"window","status":"running","config":{
+                "bucketName":"bucket","workloadType":"write-only","objectCount":12,"objectSizes":[32,64]},
+                "activeObjects":[],"nextObjectIndex":0,"nextSizeIndex":0});
+            let resources = Arc::new(benchmark_runtime::Resources::new(&state["config"]));
+            let client = benchmark_backend::build(&profile, resources.metrics.clone())
+                .await
+                .unwrap();
+            let owner = BenchmarkOwner::new(state.clone());
+            let tasks = plan_benchmark_batch(&state, 12, 7);
+            assert_eq!(tasks.len(), 7);
+            assert_eq!(state["nextObjectIndex"], 0);
+            let server = async {
+                let first = accept_put(&listener).await;
+                let second = accept_put(&listener).await;
+                assert!(timeout(Duration::from_millis(30), listener.accept())
+                    .await
+                    .is_err());
+                if fail {
+                    reply(second, "403 Forbidden").await;
+                    // Do not refill on failure, but settle the other request.
+                    assert!(timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err());
+                } else {
+                    reply(second, "200 OK").await;
+                    let third = accept_put(&listener).await;
+                    owner.acknowledge(Some("paused"));
+                    reply(third, "200 OK").await;
+                }
+                reply(first, "200 OK").await;
+            };
+            let execute = execute_benchmark_batch(
+                &tasks,
+                &client,
+                &mut state,
+                2,
+                &owner,
+                10.0,
+                Instant::now(),
+                0.0,
+                resources,
+            );
+            let (outcome, ()) = timeout(Duration::from_secs(8), async {
+                tokio::join!(execute, server)
+            })
+            .await
+            .unwrap();
+            let (results, error) = outcome.unwrap();
+            assert_eq!(error.is_some(), fail);
+            assert_eq!(results.len(), if fail { 1 } else { 3 });
+            let sent = if fail { 2 } else { 3 };
+            assert_eq!(state["nextObjectIndex"], sent);
+            assert_eq!(state["nextSizeIndex"], sent);
+        }
+    }
+
+    #[test]
+    fn write_window_never_reserves_a_key_twice() {
+        let state = json!({"config":{"workloadType":"write-only","objectCount":3,"objectSizes":[32]},
+            "activeObjects":[{"key":"a"},{"key":"b"}],"nextObjectIndex":2,"nextActiveIndex":1});
+        let tasks = plan_benchmark_batch(&state, 512, 512);
+        let keys = tasks
+            .iter()
+            .map(|task| match &task.kind {
+                BenchmarkTaskKind::Put { key, .. } => key,
+                _ => panic!("only writes should be planned"),
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(keys.len(), 3);
+    }
 }

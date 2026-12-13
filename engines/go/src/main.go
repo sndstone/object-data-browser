@@ -18,12 +18,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
@@ -141,6 +143,13 @@ func main() {
 			case "startDownload":
 				result, err := runTransfer(req, "download")
 				writeResult(req, result, err)
+			case "getBenchmarkStatus":
+				if raw, ok := benchmarkStatusRawJSON(req.Params); ok {
+					writeRawResult(req.RequestID, raw)
+					continue
+				}
+				result, err := dispatchRequest(req)
+				writeResult(req, result, err)
 			default:
 				result, err := dispatchRequest(req)
 				writeResult(req, result, err)
@@ -183,9 +192,19 @@ func main() {
 	}
 }
 
+func writeRawResult(requestID string, raw json.RawMessage) {
+	out, _ := json.Marshal(response{RequestID: requestID, OK: true, Result: raw})
+	fmt.Println(string(out))
+}
+
 func writeResult(req request, result map[string]interface{}, err error) {
 	if err != nil {
 		writeJSON(response{RequestID: req.RequestID, OK: false, Error: mapError(err)})
+		return
+	}
+	if strings.Contains(strings.ToLower(req.Method), "benchmark") {
+		out, _ := json.Marshal(response{RequestID: req.RequestID, OK: true, Result: benchmarkSafeValue(result)})
+		fmt.Println(string(out))
 		return
 	}
 	writeJSON(response{RequestID: req.RequestID, OK: true, Result: result})
@@ -475,7 +494,7 @@ func newProfileS3Client(ctx context.Context, p profile, httpClient *http.Client,
 			o.BaseEndpoint = aws.String(p.EndpointURL)
 		}
 		o.APIOptions = append(o.APIOptions, func(stack *middleware.Stack) error {
-			return stack.Build.Add(middleware.BuildMiddlewareFunc("ObjectBrowserRequestContext", func(ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler) (middleware.BuildOutput, middleware.Metadata, error) {
+			if err := stack.Build.Add(middleware.BuildMiddlewareFunc("ObjectBrowserRequestContext", func(ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler) (middleware.BuildOutput, middleware.Metadata, error) {
 				if req, ok := in.Request.(*smithyhttp.Request); ok {
 					if p.RequesterPays {
 						req.Header.Set("x-amz-request-payer", "requester")
@@ -485,6 +504,14 @@ func newProfileS3Client(ctx context.Context, p profile, httpClient *http.Client,
 					}
 				}
 				return next.HandleBuild(ctx, in)
+			}), middleware.Before); err != nil {
+				return err
+			}
+			return stack.Finalize.Add(middleware.FinalizeMiddlewareFunc("ObjectBrowserBenchmarkPayloadHash", func(ctx context.Context, in middleware.FinalizeInput, next middleware.FinalizeHandler) (middleware.FinalizeOutput, middleware.Metadata, error) {
+				if hash, ok := ctx.Value(benchmarkPayloadHashKey{}).(string); ok && hash != "" && v4.GetPayloadHash(ctx) == "" {
+					ctx = v4.SetPayloadHash(ctx, hash)
+				}
+				return next.HandleFinalize(ctx, in)
 			}), middleware.Before)
 		})
 	}
@@ -507,7 +534,18 @@ func profileTransport(p profile) (*http.Transport, error) {
 		}
 		tlsConfig.RootCAs = roots
 	}
-	return &http.Transport{Proxy: http.ProxyFromEnvironment, DialContext: (&net.Dialer{Timeout: time.Duration(p.ConnectTimeoutSeconds) * time.Second}).DialContext, TLSHandshakeTimeout: time.Duration(p.ConnectTimeoutSeconds) * time.Second, ResponseHeaderTimeout: time.Duration(p.ReadTimeoutSeconds) * time.Second, MaxIdleConns: p.MaxPoolConnections, MaxIdleConnsPerHost: p.MaxPoolConnections, IdleConnTimeout: 90 * time.Second, TLSClientConfig: tlsConfig}, nil
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: time.Duration(p.ConnectTimeoutSeconds) * time.Second}).DialContext,
+		TLSHandshakeTimeout:   time.Duration(p.ConnectTimeoutSeconds) * time.Second,
+		ResponseHeaderTimeout: time.Duration(p.ReadTimeoutSeconds) * time.Second,
+		MaxIdleConns:          p.MaxPoolConnections,
+		MaxIdleConnsPerHost:   p.MaxPoolConnections,
+		IdleConnTimeout:       90 * time.Second,
+		WriteBufferSize:       128 * 1024,
+		ReadBufferSize:        64 * 1024,
+		TLSClientConfig:       tlsConfig,
+	}, nil
 }
 
 type loggingRoundTripper struct {
@@ -526,6 +564,9 @@ func (rt loggingRoundTripper) RoundTrip(request *http.Request) (*http.Response, 
 		return rt.roundTripGCS(request)
 	}
 	recordBenchmarkAttempt(request.Context())
+	if !rt.diagnostics.EnableAPILogging && !rt.diagnostics.EnableDebugLogging {
+		return rt.base.RoundTrip(request)
+	}
 	secrets, _ := request.Context().Value(encryptionContextKey{}).([]string)
 	secrets = append(append([]string(nil), secrets...), encryptionSecrets(request.Header)...)
 	if rt.diagnostics.EnableAPILogging {
@@ -2651,6 +2692,13 @@ func benchmarkPercentile(values []float64, percentile float64) float64 {
 	}
 	sortedValues := append([]float64(nil), values...)
 	sort.Float64s(sortedValues)
+	return benchmarkPercentileSorted(sortedValues, percentile)
+}
+
+func benchmarkPercentileSorted(sortedValues []float64, percentile float64) float64 {
+	if len(sortedValues) == 0 {
+		return 0
+	}
 	if len(sortedValues) == 1 {
 		return sortedValues[0]
 	}
@@ -2665,13 +2713,15 @@ func benchmarkPercentile(values []float64, percentile float64) float64 {
 }
 
 func benchmarkLatencyPercentiles(values []float64) map[string]interface{} {
+	sortedValues := append([]float64(nil), values...)
+	sort.Float64s(sortedValues)
 	return map[string]interface{}{
-		"p50":  roundFloat(benchmarkPercentile(values, 50)),
-		"p75":  roundFloat(benchmarkPercentile(values, 75)),
-		"p90":  roundFloat(benchmarkPercentile(values, 90)),
-		"p95":  roundFloat(benchmarkPercentile(values, 95)),
-		"p99":  roundFloat(benchmarkPercentile(values, 99)),
-		"p999": roundFloat(benchmarkPercentile(values, 99.9)),
+		"p50":  roundFloat(benchmarkPercentileSorted(sortedValues, 50)),
+		"p75":  roundFloat(benchmarkPercentileSorted(sortedValues, 75)),
+		"p90":  roundFloat(benchmarkPercentileSorted(sortedValues, 90)),
+		"p95":  roundFloat(benchmarkPercentileSorted(sortedValues, 95)),
+		"p99":  roundFloat(benchmarkPercentileSorted(sortedValues, 99)),
+		"p999": roundFloat(benchmarkPercentileSorted(sortedValues, 99.9)),
 	}
 }
 
@@ -2725,16 +2775,16 @@ func benchmarkSummaryFromState(state map[string]interface{}) map[string]interfac
 		perOperation := map[string]interface{}{}
 		windowLatencies := make([]float64, 0, len(records))
 		windowBytes := 0
-		for _, record := range records {
-			operation := strings.ToUpper(asString(record["operation"]))
-			perOperation[operation] = asInt(perOperation[operation]) + benchmarkOperationCount(record)
-			windowLatencies = append(windowLatencies, asFloat(record["latencyMs"]))
-			windowBytes += asInt(record["bytesTransferred"])
-		}
 		windowOps := 0
 		for _, record := range records {
-			windowOps += benchmarkOperationCount(record)
+			count := benchmarkOperationCount(record)
+			operation := strings.ToUpper(asString(record["operation"]))
+			perOperation[operation] = asInt(perOperation[operation]) + count
+			windowLatencies = append(windowLatencies, asFloat(record["latencyMs"]))
+			windowBytes += asInt(record["bytesTransferred"])
+			windowOps += count
 		}
+		sort.Float64s(windowLatencies)
 		windowSeconds := math.Min(1.0, math.Max(activeElapsed-float64(second-1), 0))
 		opsPerSecond, bytesPerSecond := 0.0, 0.0
 		if windowSeconds > 0 {
@@ -2756,7 +2806,7 @@ func benchmarkSummaryFromState(state map[string]interface{}) map[string]interfac
 			"operationCount":   windowOps,
 			"bytesTransferred": windowBytes,
 			"averageLatencyMs": roundFloat(meanFloat(windowLatencies)),
-			"p95LatencyMs":     roundFloat(benchmarkPercentile(windowLatencies, 95)),
+			"p95LatencyMs":     roundFloat(benchmarkPercentileSorted(windowLatencies, 95)),
 			"operations":       perOperation,
 		})
 	}
@@ -2788,13 +2838,14 @@ func benchmarkSummaryFromState(state map[string]interface{}) map[string]interfac
 	sizeLatencyBuckets := make([]map[string]interface{}, 0, len(sizeKeys))
 	for _, sizeBytes := range sizeKeys {
 		values := sizeLatency[sizeBytes]
+		sort.Float64s(values)
 		sizeLatencyBuckets = append(sizeLatencyBuckets, map[string]interface{}{
 			"sizeBytes":    sizeBytes,
 			"count":        len(values),
 			"avgLatencyMs": roundFloat(meanFloat(values)),
-			"p50LatencyMs": roundFloat(benchmarkPercentile(values, 50)),
-			"p95LatencyMs": roundFloat(benchmarkPercentile(values, 95)),
-			"p99LatencyMs": roundFloat(benchmarkPercentile(values, 99)),
+			"p50LatencyMs": roundFloat(benchmarkPercentileSorted(values, 50)),
+			"p95LatencyMs": roundFloat(benchmarkPercentileSorted(values, 95)),
+			"p99LatencyMs": roundFloat(benchmarkPercentileSorted(values, 99)),
 		})
 	}
 	sizes := benchmarkSizeList(asMap(state["config"]))
@@ -2882,24 +2933,29 @@ func readBenchmarkState(runID string) (map[string]interface{}, error) {
 }
 
 func writeBenchmarkState(state map[string]interface{}) error {
-	data, err := json.Marshal(benchmarkSafeState(state))
+	_, err := writeBenchmarkSafeState(asString(state["id"]), benchmarkSafeState(state))
+	return err
+}
+
+func writeBenchmarkSafeState(runID string, safe map[string]interface{}) ([]byte, error) {
+	data, err := json.Marshal(safe)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	path := benchmarkStatePath(asString(state["id"]))
+	path := benchmarkStatePath(runID)
 	temp, err := os.CreateTemp(runtimeDir(), ".benchmark-*.tmp")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(temp.Name())
 	if _, err = temp.Write(data); err != nil {
 		temp.Close()
-		return err
+		return nil, err
 	}
 	if err = temp.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	return os.Rename(temp.Name(), path)
+	return data, os.Rename(temp.Name(), path)
 }
 
 func refreshBenchmarkSnapshot(state map[string]interface{}) {
@@ -2942,21 +2998,29 @@ func materializeBenchmarkState(state map[string]interface{}) (map[string]interfa
 	if threads > 64 {
 		threads = 64
 	}
+	if pool := asInt(config["maxPoolConnections"]); pool > 0 && pool < threads {
+		threads = pool
+	}
 	processedCount := asInt(state["processedCount"])
 	durationComplete := asString(config["testMode"]) != "operation-count" && activeElapsed >= float64(durationSeconds)
 	operationComplete := asString(config["testMode"]) == "operation-count" && processedCount >= operationCount
-	// The owner runs continuously. Poll cadence never schedules storage work.
+	owner, _ := state["_benchmarkOwner"].(*benchmarkOwner)
+	// When running under a benchmark owner, execute continuously across worker
+	// slots without waiting for a barrier after every threads-sized group.
+	// Direct callers (tests without an owner) keep single-batch stepping.
 	batchSize := threads
-	if batchSize > 64 {
-		batchSize = 64
-	}
-	if asString(config["testMode"]) == "operation-count" && batchSize > operationCount-processedCount {
-		batchSize = operationCount - processedCount
-	}
-	if durationComplete || operationComplete {
+	if owner != nil {
 		batchSize = 0
+	} else {
+		if batchSize > 64 {
+			batchSize = 64
+		}
+		if asString(config["testMode"]) == "operation-count" && batchSize > operationCount-processedCount {
+			batchSize = operationCount - processedCount
+		}
 	}
-	if batchSize > 0 {
+	shouldRun := !durationComplete && !operationComplete && (owner == nil || !owner.hasPendingControl())
+	if shouldRun && (owner != nil || batchSize > 0) {
 		payloads, ok := state["_benchmarkPayloadStore"].(*benchmarkPayloadStore)
 		if !ok {
 			var storeErr error
@@ -2972,16 +3036,25 @@ func materializeBenchmarkState(state map[string]interface{}) (map[string]interfa
 			counters.retries.Store(int64(asInt(state["retryCount"])))
 			state["_benchmarkCounters"] = counters
 		}
-		p, profileErr := benchmarkProfile(asMap(state["profile"]), config)
-		if profileErr != nil {
-			return nil, profileErr
+		executor, _ := state["_benchmarkExecutor"].(*benchmarkExecutor)
+		if executor == nil || owner == nil {
+			p, profileErr := benchmarkProfile(asMap(state["profile"]), config)
+			if profileErr != nil {
+				return nil, profileErr
+			}
+			var executorErr error
+			executor, executorErr = buildBenchmarkExecutor(p, asString(config["bucketName"]), counters)
+			if executorErr != nil {
+				return nil, executorErr
+			}
+			executor.payloads = payloads
+			if owner != nil {
+				state["_benchmarkExecutor"] = executor
+			}
+		} else {
+			executor.payloads = payloads
 		}
-		executor, executorErr := buildBenchmarkExecutor(p, asString(config["bucketName"]), counters)
-		if executorErr != nil {
-			return nil, executorErr
-		}
-		executor.payloads = payloads
-		if batchErr := runBenchmarkBatch(state, executor, config, batchSize, threads, operationCount); batchErr != nil {
+		if batchErr := runBenchmarkWorkerPool(state, executor, config, batchSize, threads, operationCount, durationSeconds, owner, counters); batchErr != nil {
 			advanceBenchmarkClock(state)
 			mapped := mapError(batchErr)
 			state["status"] = "failed"
@@ -3088,13 +3161,14 @@ func exportBenchmarkResults(params map[string]interface{}) (map[string]interface
 }
 
 type benchmarkExecutor struct {
-	payloads    *benchmarkPayloadStore
-	putReader   func(key string, payload io.ReadSeeker, size int64) error
-	getReader   func(key string) (io.ReadCloser, error)
-	put         func(key string, payload []byte) error
-	get         func(key string) ([]byte, error)
-	deleteOne   func(key string) error
-	deleteBatch func(keys []string) (deleted map[string]bool, missing map[string]bool, fatalErrors []string, err error)
+	payloads          *benchmarkPayloadStore
+	putReader         func(key string, payload io.ReadSeeker, size int64) error
+	putReaderWithHash func(key string, payload io.ReadSeeker, size int64, sha256Hex string) error
+	getReader         func(key string) (io.ReadCloser, error)
+	put               func(key string, payload []byte) error
+	get               func(key string) ([]byte, error)
+	deleteOne         func(key string) error
+	deleteBatch       func(keys []string) (deleted map[string]bool, missing map[string]bool, fatalErrors []string, err error)
 }
 
 func buildBenchmarkExecutor(p profile, bucketName string, counters *benchmarkCounters) (*benchmarkExecutor, error) {
@@ -3109,16 +3183,25 @@ func buildS3BenchmarkExecutor(p profile, bucketName string, counters *benchmarkC
 	if err != nil {
 		return nil, err
 	}
+	bucketPtr := aws.String(bucketName)
+	putWithHash := func(key string, payload io.ReadSeeker, size int64, sha256Hex string) error {
+		reqCtx := benchmarkRequestContext(ctx, counters)
+		if sha256Hex != "" {
+			reqCtx = benchmarkPayloadHashContext(reqCtx, sha256Hex)
+		}
+		_, putErr := client.PutObject(reqCtx, &s3.PutObjectInput{
+			Bucket:        bucketPtr,
+			Key:           aws.String(key),
+			Body:          payload,
+			ContentLength: aws.Int64(size),
+		})
+		return putErr
+	}
 	return &benchmarkExecutor{
 		putReader: func(key string, payload io.ReadSeeker, size int64) error {
-			_, putErr := client.PutObject(benchmarkRequestContext(ctx, counters), &s3.PutObjectInput{
-				Bucket:        aws.String(bucketName),
-				Key:           aws.String(key),
-				Body:          payload,
-				ContentLength: aws.Int64(size),
-			})
-			return putErr
+			return putWithHash(key, payload, size, "")
 		},
+		putReaderWithHash: putWithHash,
 		getReader: func(key string) (io.ReadCloser, error) {
 			output, getErr := client.GetObject(benchmarkRequestContext(ctx, counters), &s3.GetObjectInput{
 				Bucket: aws.String(bucketName),
@@ -3210,18 +3293,38 @@ func removeBenchmarkActiveObject(state map[string]interface{}, key string) {
 		}
 	}
 	state["activeObjects"] = filtered
+	delete(state, "_benchmarkActiveIndex")
+}
+
+func formatBenchmarkObjectKey(prefix string, index, sizeBytes int) string {
+	var buf [128]byte
+	out := append(buf[:0], prefix...)
+	out = append(out, "obj-"...)
+	var numBuf [20]byte
+	digits := strconv.AppendInt(numBuf[:0], int64(index), 10)
+	for pad := 6 - len(digits); pad > 0; pad-- {
+		out = append(out, '0')
+	}
+	out = append(out, digits...)
+	out = append(out, '-')
+	out = strconv.AppendInt(out, int64(sizeBytes), 10)
+	out = append(out, ".bin"...)
+	return string(out)
 }
 
 // planBenchmarkOperation selects the next operation and reserves the object
 // pool slots it needs. The caller must hold the benchmark state mutex.
 func planBenchmarkOperation(state map[string]interface{}, plannedCount int, supportsBatchDelete bool) benchmarkOpPlan {
 	config := asMap(state["config"])
+	return planBenchmarkOperationPrepared(state, config, benchmarkSizeList(config), asString(state["benchmarkPrefix"]), plannedCount, supportsBatchDelete)
+}
+
+func planBenchmarkOperationPrepared(state, config map[string]interface{}, sizes []int, prefix string, plannedCount int, supportsBatchDelete bool) benchmarkOpPlan {
 	activeObjects := asMapSlice(state["activeObjects"])
 	operation := benchmarkOperationForIndex(config, plannedCount)
 	if (operation == "GET" || operation == "DELETE") && len(activeObjects) == 0 {
 		operation = "PUT"
 	}
-	sizes := benchmarkSizeList(config)
 	nextSizeIndex := asInt(state["nextSizeIndex"])
 	sizeBytes := sizes[nextSizeIndex%len(sizes)]
 	state["nextSizeIndex"] = nextSizeIndex + 1
@@ -3235,7 +3338,7 @@ func planBenchmarkOperation(state map[string]interface{}, plannedCount int, supp
 			state["nextActiveIndex"] = nextActiveIndex + 1
 		} else {
 			nextObjectIndex := asInt(state["nextObjectIndex"])
-			plan.key = fmt.Sprintf("%sobj-%06d-%d.bin", asString(state["benchmarkPrefix"]), nextObjectIndex, sizeBytes)
+			plan.key = formatBenchmarkObjectKey(prefix, nextObjectIndex, sizeBytes)
 			state["nextObjectIndex"] = nextObjectIndex + 1
 		}
 	case "GET":
@@ -3245,6 +3348,11 @@ func planBenchmarkOperation(state map[string]interface{}, plannedCount int, supp
 		state["nextActiveIndex"] = nextActiveIndex + 1
 	default:
 		deleteBatchSize := benchmarkDeleteBatchSize(config, len(activeObjects))
+		if asString(config["testMode"]) == "operation-count" {
+			if left := asInt(config["operationCount"]) - plannedCount; left > 0 && left < deleteBatchSize {
+				deleteBatchSize = left
+			}
+		}
 		if !supportsBatchDelete {
 			deleteBatchSize = 1
 		}
@@ -3264,6 +3372,7 @@ func planBenchmarkOperation(state map[string]interface{}, plannedCount int, supp
 			}
 		}
 		state["activeObjects"] = filtered
+		delete(state, "_benchmarkActiveIndex")
 		plan.multiDelete = supportsBatchDelete && benchmarkDeleteMode(config) == "multi-object-post" && len(plan.batchKeys) > 1
 		plan.key = asString(selected[0]["key"])
 		plan.sizeBytes = asInt(selected[0]["sizeBytes"])
@@ -3293,13 +3402,15 @@ func executeBenchmarkOperation(executor *benchmarkExecutor, runID string, config
 				return result, err
 			}
 		}
-		payload, cleanup, err := store.open(runID, plan.key, plan.sizeBytes, asBool(config["randomData"]))
+		payload, sha256Hex, cleanup, err := store.openWithHash(runID, plan.key, plan.sizeBytes, asBool(config["randomData"]))
 		if err != nil {
 			return result, err
 		}
 		defer cleanup()
 		started := time.Now()
-		if executor.putReader != nil {
+		if executor.putReaderWithHash != nil {
+			err = executor.putReaderWithHash(plan.key, payload, int64(plan.sizeBytes), sha256Hex)
+		} else if executor.putReader != nil {
 			err = executor.putReader(plan.key, payload, int64(plan.sizeBytes))
 		} else {
 			var data []byte
@@ -3403,18 +3514,7 @@ func applyBenchmarkResult(state map[string]interface{}, plan benchmarkOpPlan, re
 		"operationCount":   result.operationCount,
 	})
 	if plan.operation == "PUT" {
-		activeObjects := asMapSlice(state["activeObjects"])
-		updated := false
-		for _, item := range activeObjects {
-			if asString(item["key"]) == plan.key {
-				item["sizeBytes"] = plan.sizeBytes
-				updated = true
-				break
-			}
-		}
-		if !updated {
-			state["activeObjects"] = append(activeObjects, map[string]interface{}{"key": plan.key, "sizeBytes": plan.sizeBytes})
-		}
+		upsertBenchmarkActiveObject(state, plan.key, plan.sizeBytes)
 	}
 	state["processedCount"] = asInt(state["processedCount"]) + result.operationCount
 	if result.checksumState == "validated_failure" {
@@ -3431,17 +3531,53 @@ func applyBenchmarkResult(state map[string]interface{}, plan benchmarkOpPlan, re
 	}
 }
 
+// upsertBenchmarkActiveObject maintains an O(1) private key index alongside
+// state["activeObjects"] so PUT completion accounting does not degrade to O(N^2).
+func upsertBenchmarkActiveObject(state map[string]interface{}, key string, sizeBytes int) {
+	activeObjects := asMapSlice(state["activeObjects"])
+	index, ok := state["_benchmarkActiveIndex"].(map[string]int)
+	if !ok || len(index) != len(activeObjects) {
+		index = make(map[string]int, len(activeObjects)+1)
+		for pos, item := range activeObjects {
+			index[asString(item["key"])] = pos
+		}
+		state["_benchmarkActiveIndex"] = index
+	}
+	if pos, exists := index[key]; exists && pos >= 0 && pos < len(activeObjects) && asString(activeObjects[pos]["key"]) == key {
+		activeObjects[pos]["sizeBytes"] = sizeBytes
+		return
+	}
+	index[key] = len(activeObjects)
+	state["activeObjects"] = append(activeObjects, map[string]interface{}{"key": key, "sizeBytes": sizeBytes})
+}
+
 // runBenchmarkBatch executes one tick's worth of operations using a worker
 // pool of up to config.concurrentThreads goroutines sharing one client.
 func runBenchmarkBatch(state map[string]interface{}, executor *benchmarkExecutor, config map[string]interface{}, batchSize, threads, operationCount int) error {
+	return runBenchmarkWorkerPool(state, executor, config, batchSize, threads, operationCount, 0, nil, nil)
+}
+
+// runBenchmarkWorkerPool executes operations across up to threads concurrent
+// workers. When batchSize > 0, at most batchSize operations are dispatched.
+// When batchSize <= 0 (continuous owner mode), workers run until the target
+// operation count or duration is reached, a pause/stop control arrives, or an
+// error occurs, checkpointing periodically without imposing per-batch barriers.
+func runBenchmarkWorkerPool(state map[string]interface{}, executor *benchmarkExecutor, config map[string]interface{}, batchSize, threads, operationCount, durationSeconds int, owner *benchmarkOwner, counters *benchmarkCounters) error {
+	continuous := batchSize <= 0
 	workers := threads
-	if workers > batchSize {
+	if !continuous && workers > batchSize {
 		workers = batchSize
+	}
+	operationMode := asString(config["testMode"]) == "operation-count"
+	plannedStart := asInt(state["processedCount"])
+	if continuous && operationMode {
+		if left := operationCount - plannedStart; left < workers {
+			workers = left
+		}
 	}
 	if workers < 1 {
 		workers = 1
 	}
-	operationMode := asString(config["testMode"]) == "operation-count"
 	runID := asString(state["id"])
 	baseElapsed := asFloat(state["activeElapsedSeconds"])
 	tickStart, ok := state["_benchmarkClock"].(time.Time)
@@ -3449,10 +3585,13 @@ func runBenchmarkBatch(state map[string]interface{}, executor *benchmarkExecutor
 		tickStart = time.Now()
 	}
 	supportsBatchDelete := executor.deleteBatch != nil
+	sizes := benchmarkSizeList(config)
+	prefix := asString(state["benchmarkPrefix"])
+	lastCheckpoint, _ := state["_benchmarkCheckpoint"].(time.Time)
 
 	var mu sync.Mutex
 	remaining := batchSize
-	plannedCount := asInt(state["processedCount"])
+	plannedCount := plannedStart
 	var failure error
 	var wg sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
@@ -3461,12 +3600,26 @@ func runBenchmarkBatch(state map[string]interface{}, executor *benchmarkExecutor
 			defer wg.Done()
 			for {
 				mu.Lock()
-				if failure != nil || remaining <= 0 || (operationMode && plannedCount >= operationCount) {
+				if failure != nil || (operationMode && plannedCount >= operationCount) {
 					mu.Unlock()
 					return
 				}
-				remaining--
-				plan := planBenchmarkOperation(state, plannedCount, supportsBatchDelete)
+				if continuous {
+					if owner.hasPendingControl() {
+						mu.Unlock()
+						return
+					}
+					if !operationMode && durationSeconds > 0 && baseElapsed+time.Since(tickStart).Seconds() >= float64(durationSeconds) {
+						mu.Unlock()
+						return
+					}
+				} else if remaining <= 0 {
+					mu.Unlock()
+					return
+				} else {
+					remaining--
+				}
+				plan := planBenchmarkOperationPrepared(state, config, sizes, prefix, plannedCount, supportsBatchDelete)
 				expected := benchmarkPlanExpectedCount(plan)
 				plannedCount += expected
 				mu.Unlock()
@@ -3476,19 +3629,18 @@ func runBenchmarkBatch(state map[string]interface{}, executor *benchmarkExecutor
 				if err != nil {
 					mu.Lock()
 					state["errorCount"] = asInt(state["errorCount"]) + 1
-					mu.Unlock()
 					if isMissingBenchmarkKeyErr(err) && plan.operation != "PUT" && !plan.multiDelete {
-						mu.Lock()
 						if plan.operation == "GET" {
 							removeBenchmarkActiveObject(state, plan.key)
 						}
 						appendBenchmarkLog(state, fmt.Sprintf("Skipped missing benchmark object %s; rotating to the next object.", plan.key))
-						remaining++
+						if !continuous {
+							remaining++
+						}
 						plannedCount -= expected
 						mu.Unlock()
 						continue
 					}
-					mu.Lock()
 					if failure == nil {
 						failure = err
 					}
@@ -3501,13 +3653,32 @@ func runBenchmarkBatch(state map[string]interface{}, executor *benchmarkExecutor
 					appendBenchmarkLog(state, result.logLine)
 				}
 				if result.retry {
-					remaining++
+					if !continuous {
+						remaining++
+					}
 					plannedCount -= expected
 					mu.Unlock()
 					continue
 				}
 				plannedCount += result.operationCount - expected
 				applyBenchmarkResult(state, plan, result, elapsedSeconds)
+				if continuous && owner != nil && time.Since(lastCheckpoint) >= benchmarkCheckpointInterval {
+					if counters != nil {
+						state["retryCount"] = int(counters.retries.Load())
+					}
+					now := time.Now()
+					state["activeElapsedSeconds"] = baseElapsed + math.Max(now.Sub(tickStart).Seconds(), 0)
+					state["_benchmarkClock"] = now
+					state["lastUpdatedAt"] = serializeTimePtr(now)
+					if cpErr := checkpointBenchmarkState(state, false); cpErr != nil {
+						if failure == nil {
+							failure = cpErr
+						}
+					} else {
+						lastCheckpoint, _ = state["_benchmarkCheckpoint"].(time.Time)
+						owner.publish()
+					}
+				}
 				mu.Unlock()
 			}
 		}()
@@ -3536,7 +3707,11 @@ func persistBenchmarkOutputs(state map[string]interface{}) error {
 		return err
 	}
 	if jsonPath != "" {
-		if err := os.WriteFile(jsonPath, []byte(mustJSON(state["resultSummary"])), 0o644); err != nil {
+		summaryBytes, err := json.Marshal(state["resultSummary"])
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(jsonPath, summaryBytes, 0o644); err != nil {
 			return err
 		}
 	}

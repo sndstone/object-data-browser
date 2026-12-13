@@ -14,6 +14,8 @@ Object browserContentSignature(AppController c, {required bool compact}) => (
       c.visibleObjects,
       c.filteringObjects,
       c.objectFilterError,
+      c.objectListingError,
+      c.listingBudgetReached,
       c.selectedObject,
       c.selectedObjectDetails,
       Object.hashAll(c.encryptionKeys),

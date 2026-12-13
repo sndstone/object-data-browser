@@ -6,6 +6,7 @@ import 'package:flutter/semantics.dart';
 import '../models/domain_models.dart';
 import '../services/app_platform.dart';
 import '../widgets/app_menu.dart';
+import '../widgets/touch_targets.dart';
 import '../widgets/edge_fade_scroll.dart';
 
 /// Lazy rows, real batch checkboxes and an independent inspection focus.
@@ -24,6 +25,7 @@ class ObjectTable extends StatelessWidget {
       required this.onSort,
       required this.onToggle,
       this.onSelectAll,
+      this.matchingFiles,
       this.onClearSelection,
       required this.contentTypeFor,
       required this.onSelect,
@@ -39,6 +41,7 @@ class ObjectTable extends StatelessWidget {
   final ValueChanged<BrowserObjectSortField> onSort;
   final void Function(ObjectEntry object, bool range) onToggle;
   final VoidCallback? onSelectAll, onClearSelection;
+  final int? matchingFiles;
   final String Function(ObjectEntry) contentTypeFor;
   final ValueChanged<ObjectEntry> onSelect;
 
@@ -49,64 +52,285 @@ class ObjectTable extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       LayoutBuilder(builder: (context, constraints) {
-        final narrow = constraints.maxWidth < 520;
-        final checkSlot = AppPlatform.isMobile ? 48.0 : _checkSlot;
-        final actionSlot = AppPlatform.isMobile ? 48.0 : _actionSlot;
+        final scaler = MediaQuery.textScalerOf(context);
+        final theme = Theme.of(context);
+        final small = theme.textTheme.bodySmall!.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+            fontFeatures: const [FontFeature.tabularFigures()]);
+        Size measure(String value, TextStyle style) {
+          final painter = TextPainter(
+              text: TextSpan(text: value, style: style),
+              textDirection: Directionality.of(context),
+              textScaler: scaler)
+            ..layout();
+          final size = painter.size;
+          painter.dispose();
+          return size;
+        }
+
+        final date = measure('8888-88-88 88:88', small);
+        final size = measure('8888.8 GiB', small);
+        final name = measure('Object', DefaultTextStyle.of(context).style);
+        final modifiedWidth = math.max(154.0, date.width.ceilToDouble() + 12);
+        final sizeWidth = math.max(80.0, size.width.ceilToDouble() + 4);
+        final touch = usesTouchTargets(context);
+        final checkSlot = touch ? 48.0 : _checkSlot;
+        final actionSlot = touch ? 48.0 : _actionSlot;
+        final available = constraints.maxWidth - checkSlot - actionSlot - 16;
+        final narrow = available <
+            modifiedWidth + sizeWidth + _iconSlot + scaler.scale(160);
+        final compactIcons = narrow && available < scaler.scale(212);
+        final iconSlot = compactIcons ? 0.0 : _iconSlot;
+        final shortDate = measure('8888-88-88', small);
+        final separate =
+            narrow && available - iconSlot < shortDate.width + size.width + 10;
         final height = math.max(
-            AppPlatform.isMobile
+            touch
                 ? 52.0
                 : compactRows
                     ? 32.0
                     : 36.0,
-            MediaQuery.textScalerOf(context).scale(14) + 18);
-        final name = Row(mainAxisSize: MainAxisSize.min, children: [
-          _sortHeader('Name', BrowserObjectSortField.name),
-          IconButton(
-            tooltip: 'Select all matching loaded objects',
-            visualDensity: VisualDensity.compact,
-            onPressed: onSelectAll,
-            icon: const Icon(Icons.select_all, size: 18),
-          ),
-          IconButton(
-            tooltip: 'Clear checked objects',
-            visualDensity: VisualDensity.compact,
-            onPressed: selectedKeys.isEmpty ? null : onClearSelection,
-            icon: const Icon(Icons.deselect, size: 18),
-          ),
-        ]);
+            narrow
+                ? name.height + date.height * (separate ? 2 : 1) + 16
+                : math.max(name.height, date.height) + 10);
+        final count = matchingFiles ?? objects.where((o) => !o.isFolder).length;
+        final all = count > 0 && selectedKeys.length == count;
+        final select = all ? onClearSelection : onSelectAll;
+        final action = all
+            ? 'Clear checked objects'
+            : 'Select all matching loaded objects';
+        final selectBox = SizedBox(
+            width: checkSlot,
+            child: Tooltip(
+                message: action,
+                child: Checkbox(
+                  semanticLabel: all
+                      ? 'Clear ${formatCount(count)} checked objects'
+                      : 'Select all ${formatCount(count)} matching loaded objects',
+                  tristate: true,
+                  value: selectedKeys.isEmpty
+                      ? false
+                      : all
+                          ? true
+                          : null,
+                  onChanged:
+                      select == null || count == 0 ? null : (_) => select(),
+                )));
+        Widget buildRow(BuildContext context, int index) {
+          final object = objects[index];
+          final inspected = object.key == selectedKey;
+          final visibleName = visibleNameFor?.call(object) ?? object.name;
+          final encrypted = isClientEncrypted?.call(object) ?? false;
+          final checked = selectedKeys.contains(object.key);
+          final showActions =
+              constraints.maxWidth < 520 || AppPlatform.isMobile || !inspected;
+
+          void toggle() =>
+              onToggle(object, HardwareKeyboard.instance.isShiftPressed);
+
+          // Hover and keyboard focus only affect the highlight and action button.
+          final visibleKey = visibleKeyFor?.call(object) ?? object.key;
+          final timestamp = formatDateTime(object.modifiedAt);
+          final cells = <Widget>[
+            SizedBox(
+                width: checkSlot,
+                child: object.isFolder
+                    ? (compactIcons
+                        ? const Icon(Icons.folder_outlined, size: 18)
+                        : null)
+                    : Checkbox(
+                        value: checked,
+                        semanticLabel: 'Select $visibleName',
+                        onChanged: (_) => toggle())),
+            if (!compactIcons)
+              SizedBox(
+                  width: iconSlot,
+                  child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Icon(
+                          object.isFolder
+                              ? Icons.folder_outlined
+                              : objectTypeIcon(
+                                  visibleKey, contentTypeFor(object)),
+                          size: 18,
+                          color: theme.colorScheme.onSurfaceVariant))),
+            Expanded(
+                child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                  Row(children: [
+                    if (encrypted)
+                      Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: Tooltip(
+                              message: 'Client-side encrypted',
+                              child: Icon(Icons.lock_outline,
+                                  size: 18,
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                  semanticLabel: 'Client-side encrypted'))),
+                    Flexible(
+                        child: Tooltip(
+                            message: visibleKey,
+                            child: Text(visibleName,
+                                maxLines: 1, overflow: TextOverflow.ellipsis)))
+                  ]),
+                  if (narrow) ...[
+                    const SizedBox(height: 2),
+                    Wrap(spacing: 10, children: [
+                      Tooltip(
+                          message: timestamp,
+                          child:
+                              Text(timestamp.split(' ').first, style: small)),
+                      if (!object.isFolder)
+                        Text(formatBytes(object.size),
+                            style: small.copyWith(
+                                color: theme.colorScheme.primary),
+                            softWrap: false),
+                    ])
+                  ]
+                ])),
+            if (!narrow) ...[
+              SizedBox(
+                  width: modifiedWidth,
+                  child: Tooltip(
+                      message:
+                          '${object.modifiedAt.toIso8601String()} · ${formatRelative(object.modifiedAt)}',
+                      child: Text(timestamp, style: small, softWrap: false))),
+              SizedBox(
+                  width: sizeWidth,
+                  child: Text(object.isFolder ? '—' : formatBytes(object.size),
+                      textAlign: TextAlign.right,
+                      style: small,
+                      softWrap: false)),
+            ],
+          ];
+          return _HoverRow(
+              builder: (active) => Semantics(
+                  selected: checked,
+                  label: [
+                    if (object.isFolder) 'Folder',
+                    if (encrypted) 'Client-side encrypted',
+                    if (inspected) 'Inspecting',
+                    if (checked) 'Checked',
+                  ].join(', '),
+                  child: Material(
+                      color: checked
+                          ? theme.colorScheme.primaryContainer
+                          : inspected
+                              ? theme.colorScheme.primary.withValues(alpha: .12)
+                              : active
+                                  ? theme.colorScheme.surfaceContainerLow
+                                  : Colors.transparent,
+                      child: Builder(builder: (rowContext) {
+                        // Keyboard and long-press open the menu
+                        // from the row's action slot, where the
+                        // actions button sits.
+                        void actions() {
+                          final box =
+                              rowContext.findRenderObject() as RenderBox;
+                          final slot = Rect.fromLTWH(
+                              box.size.width - 8 - actionSlot,
+                              0,
+                              actionSlot,
+                              box.size.height);
+                          onShowContextMenu(object,
+                              slot.shift(box.localToGlobal(Offset.zero)));
+                        }
+
+                        return CallbackShortcuts(
+                            bindings: {
+                              const SingleActivator(LogicalKeyboardKey.space):
+                                  toggle,
+                              const SingleActivator(LogicalKeyboardKey.enter):
+                                  () => onSelect(object),
+                              const SingleActivator(LogicalKeyboardKey.f10,
+                                  shift: true): actions,
+                            },
+                            child: InkWell(
+                                onTap: () {
+                                  if (HardwareKeyboard
+                                      .instance.isShiftPressed) {
+                                    toggle();
+                                  } else {
+                                    onSelect(object);
+                                  }
+                                },
+                                onLongPress: actions,
+                                onSecondaryTapDown: (details) =>
+                                    onShowContextMenu(object,
+                                        details.globalPosition & Size.zero),
+                                child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 8),
+                                    child: Row(children: [
+                                      ...cells,
+                                      SizedBox(
+                                          width: actionSlot,
+                                          child: Visibility(
+                                              visible: (AppPlatform.isMobile ||
+                                                      narrow ||
+                                                      active) &&
+                                                  showActions,
+                                              maintainState: true,
+                                              maintainAnimation: true,
+                                              maintainSize: true,
+                                              // The menu opens from
+                                              // this button's bounds.
+                                              child: Builder(
+                                                  builder: (buttonContext) =>
+                                                      IconButton(
+                                                          tooltip:
+                                                              'Object actions for $visibleName',
+                                                          icon: const Icon(
+                                                              Icons.more_horiz),
+                                                          onPressed: () =>
+                                                              onShowContextMenu(
+                                                                  object,
+                                                                  globalRectOf(
+                                                                      buttonContext)))))),
+                                    ]))));
+                      }))));
+        }
+
         return Column(children: [
           Padding(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-              child: narrow
-                  ? Wrap(spacing: 4, children: [
-                      name,
-                      _sortHeader(
-                          'Modified', BrowserObjectSortField.lastModified),
-                      _sortHeader('Size', BrowserObjectSortField.size),
-                    ])
-                  // Header cells share the row's fixed leading slots and
-                  // column widths so labels sit directly over their values.
-                  : Row(children: [
-                      SizedBox(width: checkSlot + _iconSlot),
-                      Expanded(
-                          child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: name)),
-                      SizedBox(
-                          width: _modifiedWidth,
-                          child: Align(
-                              alignment: Alignment.centerLeft,
-                              child: _sortHeader('Modified',
-                                  BrowserObjectSortField.lastModified))),
-                      SizedBox(
-                          width: _sizeWidth,
-                          child: Align(
-                              alignment: Alignment.centerRight,
-                              child: _sortHeader(
-                                  'Size', BrowserObjectSortField.size,
-                                  trailingAligned: true))),
-                      SizedBox(width: actionSlot)
-                    ])),
+              child: Row(children: [
+                selectBox,
+                if (!narrow) SizedBox(width: iconSlot),
+                if (narrow)
+                  Expanded(
+                      child: Wrap(
+                          alignment: WrapAlignment.spaceBetween,
+                          children: [
+                        _sortHeader('Name', BrowserObjectSortField.name),
+                        _sortHeader(
+                            'Modified', BrowserObjectSortField.lastModified),
+                        _sortHeader('Size', BrowserObjectSortField.size),
+                      ]))
+                else ...[
+                  Expanded(
+                      child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: _sortHeader(
+                              'Name', BrowserObjectSortField.name))),
+                  SizedBox(
+                      width: modifiedWidth,
+                      child: Align(
+                          alignment: Alignment.centerLeft,
+                          child: _sortHeader('Modified',
+                              BrowserObjectSortField.lastModified))),
+                  SizedBox(
+                      width: sizeWidth,
+                      child: Align(
+                          alignment: Alignment.centerRight,
+                          child: _sortHeader(
+                              'Size', BrowserObjectSortField.size,
+                              trailingAligned: true))),
+                  SizedBox(width: actionSlot)
+                ],
+              ])),
           const Divider(height: 1),
           Expanded(
               child: VerticalEdgeFade(
@@ -114,214 +338,11 @@ class ObjectTable extends StatelessWidget {
                       key: const ValueKey('object-panel-list'),
                       itemExtent: height,
                       itemCount: objects.length,
-                      itemBuilder: (context, index) {
-                        final object = objects[index];
-                        final inspected = object.key == selectedKey;
-                        final visibleName =
-                            visibleNameFor?.call(object) ?? object.name;
-                        final encrypted =
-                            isClientEncrypted?.call(object) ?? false;
-                        final checked = selectedKeys.contains(object.key);
-                        final showActions =
-                            selectedKeys.isEmpty && selectedKey == null;
-                        final theme = Theme.of(context);
-                        void toggle() => onToggle(
-                            object, HardwareKeyboard.instance.isShiftPressed);
-                        return _HoverRow(
-                            builder: (active) => Semantics(
-                                selected: checked || inspected,
-                                label: object.isFolder
-                                    ? 'Folder $visibleName'
-                                    : encrypted
-                                        ? '$visibleName, Client-side encrypted'
-                                        : null,
-                                child: Material(
-                                    color: checked || inspected
-                                        ? theme.colorScheme.primaryContainer
-                                        : active
-                                            ? theme
-                                                .colorScheme.surfaceContainerLow
-                                            : Colors.transparent,
-                                    child: Builder(builder: (rowContext) {
-                                      // Keyboard and long-press open the menu
-                                      // from the row's action slot, where the
-                                      // actions button sits.
-                                      void actions() {
-                                        final box = rowContext
-                                            .findRenderObject() as RenderBox;
-                                        final slot = Rect.fromLTWH(
-                                            box.size.width - 8 - actionSlot,
-                                            0,
-                                            actionSlot,
-                                            box.size.height);
-                                        onShowContextMenu(
-                                            object,
-                                            slot.shift(box
-                                                .localToGlobal(Offset.zero)));
-                                      }
-
-                                      return CallbackShortcuts(
-                                          bindings: {
-                                            const SingleActivator(
-                                                    LogicalKeyboardKey.space):
-                                                toggle,
-                                            const SingleActivator(
-                                                    LogicalKeyboardKey.enter):
-                                                () => onSelect(object),
-                                            const SingleActivator(
-                                                LogicalKeyboardKey.f10,
-                                                shift: true): actions,
-                                          },
-                                          child: InkWell(
-                                              onTap: () {
-                                                if (HardwareKeyboard
-                                                    .instance.isShiftPressed) {
-                                                  toggle();
-                                                } else {
-                                                  onSelect(object);
-                                                }
-                                              },
-                                              onLongPress: actions,
-                                              onSecondaryTapDown: (details) =>
-                                                  onShowContextMenu(
-                                                      object,
-                                                      details.globalPosition &
-                                                          Size.zero),
-                                              child: Padding(
-                                                  padding: const EdgeInsets
-                                                      .symmetric(horizontal: 8),
-                                                  child: Row(children: [
-                                                    // Fixed checkbox and icon slots keep
-                                                    // folder and file names aligned.
-                                                    SizedBox(
-                                                        width: checkSlot,
-                                                        child: object.isFolder
-                                                            ? null
-                                                            : Checkbox(
-                                                                value: checked,
-                                                                semanticLabel:
-                                                                    'Select $visibleName',
-                                                                onChanged: (_) =>
-                                                                    toggle())),
-                                                    SizedBox(
-                                                      width: _iconSlot,
-                                                      child: Align(
-                                                          alignment: Alignment
-                                                              .centerLeft,
-                                                          child: Icon(
-                                                              object.isFolder
-                                                                  ? Icons
-                                                                      .folder_outlined
-                                                                  : objectTypeIcon(
-                                                                      visibleKeyFor?.call(
-                                                                              object) ??
-                                                                          object
-                                                                              .key,
-                                                                      contentTypeFor(
-                                                                          object)),
-                                                              size: 18,
-                                                              color: theme
-                                                                  .colorScheme
-                                                                  .onSurfaceVariant)),
-                                                    ),
-                                                    if (encrypted)
-                                                      Padding(
-                                                        padding:
-                                                            const EdgeInsets
-                                                                .only(right: 6),
-                                                        child: Tooltip(
-                                                          message:
-                                                              'Client-side encrypted',
-                                                          child: Icon(
-                                                            Icons.lock_outline,
-                                                            size: 18,
-                                                            color: theme
-                                                                .colorScheme
-                                                                .onSurfaceVariant,
-                                                            semanticLabel:
-                                                                'Client-side encrypted',
-                                                          ),
-                                                        ),
-                                                      ),
-                                                    Expanded(
-                                                        child: Tooltip(
-                                                            message: visibleKeyFor
-                                                                    ?.call(
-                                                                        object) ??
-                                                                object.key,
-                                                            child: Text(
-                                                                visibleName,
-                                                                maxLines: 1,
-                                                                overflow:
-                                                                    TextOverflow
-                                                                        .ellipsis))),
-                                                    if (!narrow)
-                                                      SizedBox(
-                                                          width: _modifiedWidth,
-                                                          child: Tooltip(
-                                                              message:
-                                                                  '${object.modifiedAt.toIso8601String()} · ${formatRelative(object.modifiedAt)}',
-                                                              child: Text(
-                                                                  formatDateTime(
-                                                                      object
-                                                                          .modifiedAt),
-                                                                  style: theme
-                                                                      .textTheme
-                                                                      .bodySmall))),
-                                                    SizedBox(
-                                                        width: narrow
-                                                            ? 72
-                                                            : _sizeWidth,
-                                                        child: Text(
-                                                            object.isFolder
-                                                                ? '—'
-                                                                : formatBytes(
-                                                                    object
-                                                                        .size),
-                                                            textAlign:
-                                                                TextAlign.right,
-                                                            style: theme
-                                                                .textTheme
-                                                                .bodySmall
-                                                                ?.copyWith(
-                                                                    fontFeatures: const [
-                                                                  FontFeature
-                                                                      .tabularFigures()
-                                                                ]))),
-                                                    SizedBox(
-                                                        width: actionSlot,
-                                                        child: Visibility(
-                                                            visible: (AppPlatform
-                                                                        .isMobile ||
-                                                                    narrow ||
-                                                                    active) &&
-                                                                showActions,
-                                                            maintainState: true,
-                                                            maintainAnimation:
-                                                                true,
-                                                            maintainSize: true,
-                                                            // The menu opens from
-                                                            // this button's bounds.
-                                                            child: Builder(
-                                                                builder: (buttonContext) => IconButton(
-                                                                    tooltip:
-                                                                        'Object actions for $visibleName',
-                                                                    icon: const Icon(
-                                                                        Icons
-                                                                            .more_horiz),
-                                                                    onPressed: () => onShowContextMenu(
-                                                                        object,
-                                                                        globalRectOf(
-                                                                            buttonContext)))))),
-                                                  ]))));
-                                    }))));
-                      }))),
+                      itemBuilder: buildRow))),
         ]);
       });
   static const double _checkSlot = 40;
   static const double _iconSlot = 24;
-  static const double _modifiedWidth = 154;
-  static const double _sizeWidth = 80;
   static const double _actionSlot = 36;
 
   Widget _sortHeader(String label, BrowserObjectSortField field,

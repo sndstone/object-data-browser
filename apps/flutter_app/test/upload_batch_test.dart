@@ -172,7 +172,7 @@ void main() {
     final upload = batch([await file('a', 10), await file('b', 10)]);
     await upload.prepare();
     final result = await upload.run();
-    expect(result.status, 'failed');
+    expect(result.status, 'unknown');
     expect(engine.requests.length, 1);
     expect(events, contains('1/not started'));
   });

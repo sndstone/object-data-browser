@@ -7,13 +7,20 @@ class SourceCodePreview extends StatelessWidget {
     required this.source,
     required this.language,
     this.textStyle,
-  });
+  }) : _prepared = null;
+
+  SourceCodePreview._measured(SourceCodePreview code, this._prepared)
+      : source = code.source,
+        language = code.language,
+        textStyle = code.textStyle;
+  final TextSpan? _prepared;
+
+  SourceCodePreview prepare(BuildContext context) =>
+      SourceCodePreview._measured(this, highlightedSpan(context));
 
   final String source;
   final String language;
   final TextStyle? textStyle;
-  static final Map<(String, String), List<Node>> _tokens = {};
-  static final Map<Object, TextSpan> _spans = {};
 
   @override
   Widget build(BuildContext context) {
@@ -27,28 +34,16 @@ class SourceCodePreview extends StatelessWidget {
   }
 
   TextSpan highlightedSpan(BuildContext context) {
+    final prepared = _prepared;
+    if (prepared != null) return prepared;
     final baseStyle = (textStyle ?? Theme.of(context).textTheme.bodyMedium)
         ?.copyWith(fontFamily: 'monospace');
-    final key = (source, language);
-    var nodes = _tokens[key];
-    if (nodes == null) {
-      nodes =
-          highlight.parse(source, language: language).nodes ?? const <Node>[];
-      // A handful of bounded previews, rather than a cache per opened object.
-      if (_tokens.length >= 4) _tokens.remove(_tokens.keys.first);
-      if (source.length <= 65536) _tokens[key] = nodes;
-    }
-    final spanKey =
-        (source, language, baseStyle, Theme.of(context).colorScheme);
-    final cached = _spans[spanKey];
-    if (cached != null) return cached;
-    final span = TextSpan(
+    final nodes =
+        highlight.parse(source, language: language).nodes ?? const <Node>[];
+    return TextSpan(
       style: baseStyle,
       children: nodes.map((node) => _spanForNode(context, node)).toList(),
     );
-    if (_spans.length >= 4) _spans.remove(_spans.keys.first);
-    if (source.length <= 65536) _spans[spanKey] = span;
-    return span;
   }
 
   TextSpan _spanForNode(BuildContext context, Node node) {

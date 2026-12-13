@@ -297,6 +297,28 @@ void main() {
     final diffMd = ConformanceExport.matrixMarkdown(report, onlyDifferences: true);
     expect(diffMd, contains('## Engine discrepancies'));
     expect(diffMd, contains('`list.v1.delimiter`'));
+
+    final visible = ['bucket.create'];
+    final csv = ConformanceExport.matrixCsv(report, visibleIds: visible);
+    final md = ConformanceExport.matrixMarkdown(report, visibleIds: visible);
+    expect(csv.trim().split('\n'), hasLength(2));
+    expect(md, contains('`bucket.create`'));
+    expect(md, isNot(contains('list.v1.delimiter')));
+    expect(
+        ConformanceExport.matrixCsv(report, visibleIds: const [])
+            .trim()
+            .split('\n'),
+        hasLength(1));
+
+    final first = a.checks.first;
+    expect(a.check(first.id), same(first));
+    a.checks.clear();
+    expect(a.check(first.id), isNull);
+    a.checks.add(first);
+    expect(a.check(first.id), same(first));
+    a.checks[0] = b.checks.last;
+    expect(a.check(first.id), isNull);
+    expect(a.check(b.checks.last.id), same(b.checks.last));
   });
 
   test('compatibility matrix CSV escapes special characters and leaks no customer keys', () async {

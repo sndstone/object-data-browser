@@ -206,12 +206,17 @@ async fn execute(request: Request) {
 
 fn reply(request_id: Option<&str>, result: SidecarResult) {
     let value = match result {
-        Ok(result) => json!({"requestId":request_id,"ok":true,"result":result}),
+        Ok(result) => {
+            let mut envelope = json!({"requestId":request_id,"ok":true});
+            envelope["result"] = result;
+            envelope
+        }
         Err(error) => json!({"requestId":request_id,"ok":false,"error":{
             "code":error.code,"message":error.message,"details":error.details
         }}),
     };
-    println!("{value}");
+    let output = value.to_string();
+    println!("{output}");
 }
 
 async fn dispatch(method: &str, params: Value) -> SidecarResult {

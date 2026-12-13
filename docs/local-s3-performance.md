@@ -1,5 +1,9 @@
 # Local S3 performance testing
 
+The [five-engine comparison](performance/s3-backends-2026-12-13.md) covers
+fixed payloads from 64 KiB to 8 MiB, a read-heavy workload and a separate
+Rust Raw multipart upload. It uses the earlier Performance build as the baseline.
+
 `scripts/local-s3-performance.py` starts a real MinIO server bound to IPv4
 loopback and points the Flutter application's `DesktopSidecarEngineService`
 at it. The test uses the same process host, request serialization, transfer
@@ -48,9 +52,18 @@ with `LOCAL_S3_BENCH_CONCURRENCY=1 LOCAL_S3_TRANSFER_CONCURRENCY=1` in the
 environment. Output defaults to `.tmp/performance/<UTC timestamp>`;
 `--output` selects a new directory. Normal `flutter test` skips this opt-in test.
 
+For the [Rust benchmark comparison](performance/local-s3-2026-12-13.md),
+use `--engines rust-raw,rust`. The default engine list remains Python, Go,
+Rust and Java. Set `--put-kib` to an integer from 1 to 8192 to vary the PUT
+size independently of the multipart file size. The runner passes this through
+as `LOCAL_S3_PUT_KIB` and names the case by size, such as `put_1024k`.
+For an 8 MiB test, start with `--put-kib 8192 --operations 96` and
+`LOCAL_S3_BENCH_CONCURRENCY=16`. Each engine and repetition retains
+768 MiB of object data until verification, plus server metadata and logs.
+
 ## Workloads and interpretation
 
-- Pure PUT benchmark: 64 KiB objects, concurrency 1/4/8, distinct keys and a
+- Pure PUT benchmark: 64 KiB objects by default, concurrency 1/4/8, distinct keys and a
   fixed operation count. Each case independently lists its prefix and verifies
   object count and sizes after timing ends.
 - Multipart upload and ranged download: 256 MiB file, 8 MiB parts/ranges,

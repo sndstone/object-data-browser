@@ -1,4 +1,5 @@
 import '../models/domain_models.dart';
+import 'action_scope.dart';
 import '../services/listing_cancellation.dart';
 
 /// Groups mixed plaintext/encrypted downloads without retaining decrypt keys.
@@ -67,7 +68,10 @@ class DownloadBatch {
         consume(job);
         _dispatching = false;
         if (job.status != 'completed') {
-          status = job.status;
+          status = const {'cancelled', 'canceled', 'failed', 'error'}
+                  .contains(job.status)
+              ? job.status
+              : 'unknown';
           break;
         }
         _completed++;
@@ -75,9 +79,13 @@ class DownloadBatch {
         _child = null;
       }
     } on ListingCancelled {
-      status = 'cancelled';
-    } catch (_) {
-      status = 'failed';
+      status =
+          ActionScope.current?.outcomeUnknown == true ? 'unknown' : 'cancelled';
+    } catch (error) {
+      status =
+          error is EngineException && error.details?['outcomeUnknown'] == true
+              ? 'unknown'
+              : 'failed';
       rethrow;
     } finally {
       _dispatching = false;

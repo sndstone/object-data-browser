@@ -201,10 +201,11 @@ class _UploadBatchCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final parents = entries.where((e) => e.source == 'upload-batch');
     final parent = parents.isEmpty ? entries.first : parents.first;
-    final files = <String, List<EventLogEntry>>{};
-    for (final entry in entries.where((e) => e.source == 'upload-file')) {
-      files.putIfAbsent(entry.requestId!, () => []).add(entry);
-    }
+    final count = entries
+        .where((e) => e.source == 'upload-file')
+        .map((e) => e.requestId)
+        .toSet()
+        .length;
     return Card(
         child: ExpansionTile(
       key: PageStorageKey(
@@ -214,29 +215,70 @@ class _UploadBatchCard extends StatelessWidget {
       subtitle: Text([
         if ((parent.bucketName ?? '').isNotEmpty) parent.bucketName!,
         parent.responseStatus ?? 'running',
-        files.length == 1 ? '1 file' : '${files.length} files',
+        count == 1 ? '1 file' : '$count files',
       ].join(' · ')),
-      children: [
-        for (final group in files.values)
-          ExpansionTile(
-            key: PageStorageKey('upload-file-${group.first.requestId}'),
-            leading: group.first.responseStatus == 'failed'
-                ? Icon(Icons.error_outline,
-                    color: Theme.of(context).colorScheme.error)
-                : Icon(group.first.responseStatus == 'completed'
-                    ? Icons.check_circle_outline
-                    : Icons.insert_drive_file_outlined),
-            title: Text(group.first.objectKey ?? 'File'),
-            subtitle: Text(group.first.responseStatus ?? ''),
-            children: [
-              for (final entry in group.reversed)
-                Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
-                    child: _EventEntryCard(entry: entry))
-            ],
-          ),
-      ],
+      children: [_UploadFiles(entries: entries)],
     ));
+  }
+}
+
+// ExpansionTile mounts these children only while expanded. Keep at most one
+// page of nested tiles alive, even for a batch filling the entire log.
+class _UploadFiles extends StatefulWidget {
+  const _UploadFiles({required this.entries});
+  final List<EventLogEntry> entries;
+  @override
+  State<_UploadFiles> createState() => _UploadFilesState();
+}
+
+class _UploadFilesState extends State<_UploadFiles> {
+  static const _pageSize = 40;
+  int _page = 0;
+  @override
+  Widget build(BuildContext context) {
+    final files = <String, List<EventLogEntry>>{};
+    for (final entry in widget.entries) {
+      if (entry.source == 'upload-file' && entry.requestId != null) {
+        files.putIfAbsent(entry.requestId!, () => []).add(entry);
+      }
+    }
+    final pages = (files.length / _pageSize).ceil();
+    final page = _page.clamp(0, pages == 0 ? 0 : pages - 1);
+    return Column(children: [
+      if (pages > 1)
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          IconButton(
+              tooltip: 'Previous files',
+              onPressed:
+                  page == 0 ? null : () => setState(() => _page = page - 1),
+              icon: const Icon(Icons.chevron_left)),
+          Text('${page + 1} / $pages'),
+          IconButton(
+              tooltip: 'Next files',
+              onPressed: page + 1 >= pages
+                  ? null
+                  : () => setState(() => _page = page + 1),
+              icon: const Icon(Icons.chevron_right))
+        ]),
+      for (final group in files.values.skip(page * _pageSize).take(_pageSize))
+        ExpansionTile(
+          key: PageStorageKey('upload-file-${group.first.requestId}'),
+          leading: group.first.responseStatus == 'failed'
+              ? Icon(Icons.error_outline,
+                  color: Theme.of(context).colorScheme.error)
+              : Icon(group.first.responseStatus == 'completed'
+                  ? Icons.check_circle_outline
+                  : Icons.insert_drive_file_outlined),
+          title: Text(group.first.objectKey ?? 'File'),
+          subtitle: Text(group.first.responseStatus ?? ''),
+          children: [
+            for (final entry in group.reversed)
+              Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                  child: _EventEntryCard(entry: entry))
+          ],
+        ),
+    ]);
   }
 }
 

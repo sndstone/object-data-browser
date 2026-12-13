@@ -8,11 +8,16 @@ class CompactSelectorOption<T> {
     required this.value,
     required this.label,
     this.icon,
+    this.badge,
+    this.badgeDescription,
+    this.hasError = false,
   });
 
   final T value;
   final String label;
   final IconData? icon;
+  final String? badge, badgeDescription;
+  final bool hasError;
 }
 
 class CompactSelector<T> extends StatelessWidget {
@@ -84,9 +89,12 @@ class CompactSelector<T> extends StatelessWidget {
         : const EdgeInsets.symmetric(horizontal: 12, vertical: 7);
 
     final touch = usesTouchTargets(context);
+    final status = option.badge != null && option.badgeDescription != null
+        ? ', ${option.badgeDescription}'
+        : '';
     return NavigationItem(
         label:
-            '${option.label}, tab ${options.indexOf(option) + 1} of ${options.length}',
+            '${option.label}, tab ${options.indexOf(option) + 1} of ${options.length}$status',
         selected: isSelected,
         onActivate: () => onChanged(option.value),
         child: Tooltip(
@@ -121,6 +129,17 @@ class CompactSelector<T> extends StatelessWidget {
                             size: dense ? 10 : 11, color: foreground),
                         SizedBox(width: dense ? 4 : 5),
                       ],
+                      if (option.badge != null)
+                        Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: Badge(
+                                backgroundColor: option.hasError
+                                    ? theme.colorScheme.error
+                                    : theme.colorScheme.primary,
+                                textColor: option.hasError
+                                    ? theme.colorScheme.onError
+                                    : theme.colorScheme.onPrimary,
+                                label: Text(option.badge!))),
                       Flexible(
                         child: Text(
                           option.label,

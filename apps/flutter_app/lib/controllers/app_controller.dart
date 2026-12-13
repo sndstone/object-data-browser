@@ -33,6 +33,9 @@ import '../services/key_file_sync_transport.dart';
 import '../services/multipart_sizing.dart';
 import '../services/source_preview.dart';
 import '../services/listing_cancellation.dart';
+import 'listing_state.dart';
+import 'bounded_log.dart';
+import 'transfer_retries.dart';
 import 'object_selection.dart';
 import 'object_query.dart';
 import 'upload_batch.dart';
@@ -372,6 +375,8 @@ class AppController extends ChangeNotifier {
   final Map<String, VaultNameKeys> _vaultNameKeys = {};
   final Map<String, String> _activeDownloadNames = {};
   int _nameKeyGeneration = 0;
+  Object? _unlockEvidenceInput;
+  bool _hasLockedNames = false;
   Future<void>? _nameKeysLoading;
   List<ObjectEntry>? _nameQueryObjects;
   List<String>? _nameQueryKeys;
@@ -409,7 +414,12 @@ class AppController extends ChangeNotifier {
           ? 'Saved'
           : 'Session only';
   int _taskSequence = 0;
-  int _guardErrorSequence = 0;
+  Object? _bannerOwner;
+  bool get _mayUpdateBanner {
+    final scope = ActionScope.current;
+    return scope == null || (!scope.superseded && scope.owner == _bannerOwner);
+  }
+
   final Map<String, String> _busyTaskIds = <String, String>{};
   bool _benchmarkPollInFlight = false;
   bool _benchmarkLifecycleActionInFlight = false;
@@ -420,6 +430,93 @@ class AppController extends ChangeNotifier {
   // superseded or cancelled and must stop. Using a generation (rather than a
   // shared bool) ensures a cancellation of run A can never be undone by run B.
   int _listingGeneration = 0;
+  final _listing = ListingState();
+  bool _deferredBrowserRefresh = false;
+  int _connectionRevision = 0;
+  int _capabilityRequest = 0;
+  int _filterRequest = 0;
+  bool _pendingPrefix = false;
+  bool _invalidFilterDraft = false;
+  int get listingRevision => _listing.revision;
+  bool isCurrentRow(ObjectEntry row) => _listing.containsRow(objects, row);
+
+  void _supersedeReads(Iterable<String> keys) {
+    for (final key in keys) {
+      _actionScopes[_busyTaskIds[key]]?.supersede();
+    }
+  }
+
+  void _clearRows() {
+    _supersedeReads(const ['refresh-objects', 'select-object']);
+    _listing.reset();
+    _listingGeneration++;
+    _filterRequest++;
+    _pendingPrefix = false;
+    _invalidFilterDraft = false;
+    _selectionArtifactsSequence++;
+    _versionPageRequestSequence++;
+    _cancelTextPreview();
+    objectSelection.clear();
+    objects = const [];
+    versions = const [];
+    objectCursor =
+        versionCursor = const ListCursor(value: null, hasMore: false);
+    selectedObject = null;
+    selectedObjectDetails = null;
+    selectedObjectPreview = null;
+    objectListingError = null;
+    objectFilterError = null;
+    listingBudgetReached = false;
+    listAllKeys = false;
+    objectPage = 1;
+    _objectQuery.invalidate();
+    _unlockEvidenceInput = null;
+    _countedRows = null;
+    _selectionSizeInput = null;
+    _selectionSizeIndex = {};
+    _selectionSizeSignature = null;
+    _nameQueryKeys = null;
+    _nameQueryObjects = null;
+  }
+
+  void _clearBucket() {
+    _supersedeReads(const ['refresh-bucket-admin']);
+    _bucketAdminRequestSequence++;
+    adminState = null;
+    currentPrefix = '';
+    _syncObjectFilterWithPrefix();
+    _clearRows();
+  }
+
+  void _changeConnection(EndpointProfile? profile) {
+    _deferredBrowserRefresh = false;
+    _connectionRevision++;
+    _capabilityRequest++;
+    _supersedeReads(const [
+      'select-profile',
+      'set-engine',
+      'refresh-buckets',
+      'select-bucket'
+    ]);
+    selectedProfile = profile;
+    capabilities = const [];
+    buckets = const [];
+    selectedBucket = null;
+    _clearBucket();
+    benchmarkDraft = benchmarkDraft.copyWith(
+        profileId: profile?.id ?? '', bucketName: '', engineId: activeEngineId);
+    testDataConfig = testDataConfig.copyWith(
+        bucketName: '',
+        endpointUrl: profile?.endpointUrl ?? '',
+        accessKey: profile?.accessKey ?? '',
+        secretKey: profile?.secretKey ?? '');
+    deleteAllConfig = deleteAllConfig.copyWith(
+        bucketName: '',
+        endpointUrl: profile?.endpointUrl ?? '',
+        accessKey: profile?.accessKey ?? '',
+        secretKey: profile?.secretKey ?? '');
+  }
+
   // Cosmetic flag reflecting whether the most recent listing run stopped due to
   // cancellation; drives the task summary only, not loop control.
   bool _listingCancelledState = false;
@@ -498,9 +595,30 @@ class AppController extends ChangeNotifier {
   List<TransferJob> get transferJobs => _transfers.snapshot;
   set transferJobs(List<TransferJob> values) => _transfers.replace(values);
   List<BrowserTaskRecord> get browserTasks => _tasks.snapshot;
-  set browserTasks(List<BrowserTaskRecord> values) => _tasks.replace(values);
+  int _runningJobs = 0, _failedJobs = 0;
+  int get runningJobs => _runningJobs;
+  int get failedJobs => _failedJobs;
+
+  void _countJob(BrowserTaskRecord? task, int delta) {
+    if (task == null) return;
+    if (task.isRunningLike) _runningJobs += delta;
+    if (const {'failed', 'error', 'unknown'}.contains(task.status)) {
+      _failedJobs += delta;
+    }
+  }
+
+  set browserTasks(List<BrowserTaskRecord> values) {
+    _tasks.replace(values);
+    _runningJobs = _failedJobs = 0;
+    for (final task in _tasks.snapshot) {
+      _countJob(task, 1);
+    }
+  }
+
   List<BenchmarkRun> benchmarkHistory = const [];
-  List<EventLogEntry> eventLog = const [];
+  final _events = BoundedLog<EventLogEntry>(eventLogLimit);
+  List<EventLogEntry> get eventLog => _events.entries;
+  set eventLog(List<EventLogEntry> entries) => _events.replace(entries);
   final Set<String> _busyActions = <String>{};
   int _busyVersion = 0;
 
@@ -527,6 +645,7 @@ class AppController extends ChangeNotifier {
   Object? _selectionSizeSignature;
   int _selectedBytes = 0;
   int get selectedObjectBytes {
+    if (objectSelection.isEmpty) return 0;
     if (!identical(_selectionSizeInput, objects)) {
       _selectionSizeInput = objects;
       _selectionSizeIndex = {for (final item in objects) item.key: item.size};
@@ -545,12 +664,34 @@ class AppController extends ChangeNotifier {
   static const int objectListingBudget = 100000;
   bool listingBudgetReached = false;
   void toggleObjectSelection(ObjectEntry object, {bool range = false}) {
-    objectSelection.toggle(object, visibleObjects, range: range);
+    if (!_listing.containsRow(objects, object)) return;
+    final rows = visibleObjects;
+    if (range && !canSelectMatchingObjects) return;
+    objectSelection.toggle(object, rows, range: range);
     notifyListeners();
   }
 
+  List<ObjectEntry>? _countedRows;
+  int _matchingFileCount = 0;
+  int get matchingFileCount {
+    final rows = visibleObjects;
+    if (!identical(rows, _countedRows)) {
+      _countedRows = rows;
+      _matchingFileCount = rows.where((row) => !row.isFolder).length;
+    }
+    return _matchingFileCount;
+  }
+
+  bool get canSelectMatchingObjects =>
+      !filteringObjects &&
+      _objectQuery.resolved &&
+      objectFilterError == null &&
+      !isBusy('refresh-objects');
+
   void selectAllLoadedObjects() {
-    objectSelection.selectAll(visibleObjects);
+    final rows = visibleObjects;
+    if (!canSelectMatchingObjects) return;
+    objectSelection.selectAll(rows);
     notifyListeners();
   }
 
@@ -580,12 +721,18 @@ class AppController extends ChangeNotifier {
   String? _bannerMessage;
   String? get bannerMessage => _bannerMessage;
   set bannerMessage(String? value) {
+    if (!_mayUpdateBanner) return;
     _bannerMessage = value;
     bannerSeverity = BannerSeverity.info;
     if (value == null) _bannerActivity = null;
   }
 
-  BannerSeverity bannerSeverity = BannerSeverity.info;
+  BannerSeverity _bannerSeverity = BannerSeverity.info;
+  BannerSeverity get bannerSeverity => _bannerSeverity;
+  set bannerSeverity(BannerSeverity value) {
+    if (_mayUpdateBanner) _bannerSeverity = value;
+  }
+
   String? pendingEventLogFilter;
   String settingsSectionName = 'Connections';
   void openConnectionSettings() {
@@ -626,7 +773,12 @@ class AppController extends ChangeNotifier {
     if (!await selectTab(WorkspaceTab.eventLog)) pendingEventLogFilter = null;
   }
 
-  String? bannerTaskId;
+  String? _bannerTaskId;
+  String? get bannerTaskId => _bannerTaskId;
+  set bannerTaskId(String? value) {
+    if (_mayUpdateBanner) _bannerTaskId = value;
+  }
+
   VersionBrowserOptions versionBrowserOptions = const VersionBrowserOptions();
   late TestDataToolConfig testDataConfig;
   late DeleteAllToolConfig deleteAllConfig;
@@ -788,6 +940,14 @@ class AppController extends ChangeNotifier {
       }
     }
     activeTab = tab;
+    if (tab == WorkspaceTab.browser && _deferredBrowserRefresh) {
+      _deferredBrowserRefresh = false;
+      final revision = _connectionRevision;
+      await _guard('Capabilities', refreshCapabilities);
+      if (revision == _connectionRevision && activeTab == tab) {
+        await refreshBuckets();
+      }
+    }
     // Opening Jobs on an empty filter hides existing history; fall back to
     // the most useful non-empty view. A chosen view that has jobs is kept.
     if (tab == WorkspaceTab.tasks && tasksForView(taskView).isEmpty) {
@@ -825,6 +985,13 @@ class AppController extends ChangeNotifier {
   Future<void> setEngine(String engineId) async {
     _cancelTextPreview();
     final shouldRefreshBrowserData = activeTab == WorkspaceTab.browser;
+    if (engineId != activeEngineId || isBusy('set-engine')) {
+      activeEngineId = engineId;
+      _changeConnection(selectedProfile);
+      _deferredBrowserRefresh =
+          !shouldRefreshBrowserData && selectedProfile != null;
+    }
+    final revision = _connectionRevision;
     await _runBusy(
       'set-engine',
       'Switching backend engine to ${_engineLabel(engineId)}...',
@@ -839,7 +1006,8 @@ class AppController extends ChangeNotifier {
           source: 'engine',
         );
         if (shouldRefreshBrowserData) {
-          await refreshCapabilities();
+          await _guard('Capabilities', refreshCapabilities);
+          if (revision != _connectionRevision) return;
         }
         if (shouldRefreshBrowserData && selectedProfile != null) {
           await refreshBuckets();
@@ -853,6 +1021,8 @@ class AppController extends ChangeNotifier {
   Future<void> setSelectedProfileById(String profileId) async {
     _cancelTextPreview();
     final profile = profiles.firstWhere((item) => item.id == profileId);
+    _changeConnection(profile);
+    final revision = _connectionRevision;
     await _runBusy(
       'select-profile',
       'Switching to endpoint profile ${profile.name}...',
@@ -880,8 +1050,8 @@ class AppController extends ChangeNotifier {
           message: 'Selected endpoint profile ${profile.name}.',
           source: 'profiles',
         );
-        await refreshCapabilities();
-        await refreshBuckets();
+        await _guard('Capabilities', refreshCapabilities);
+        if (revision == _connectionRevision) await refreshBuckets();
       },
     );
   }
@@ -909,10 +1079,22 @@ class AppController extends ChangeNotifier {
       capabilities = const [];
       return;
     }
-    capabilities = await _engineService.getCapabilities(
-      engineId: activeEngineId,
-      profile: profile,
-    );
+    final id = ++_capabilityRequest;
+    final engine = activeEngineId;
+    bool current() =>
+        id == _capabilityRequest &&
+        activeEngineId == engine &&
+        sameStorageTarget(profile, selectedProfile);
+    try {
+      final request =
+          _engineService.getCapabilities(engineId: engine, profile: profile);
+      final result = await (ActionScope.current?.wait(request) ?? request);
+      if (!current()) return;
+      capabilities = result;
+    } catch (_) {
+      if (!current()) return;
+      rethrow;
+    }
     _addEvent(
       level: 'INFO',
       category: 'Capabilities',
@@ -929,6 +1111,12 @@ class AppController extends ChangeNotifier {
       return;
     }
     if (_blockUnsupportedProfile(profile)) return;
+    final engine = activeEngineId;
+    final revision = _connectionRevision;
+    bool current() =>
+        revision == _connectionRevision &&
+        activeEngineId == engine &&
+        sameStorageTarget(profile, selectedProfile);
     await _runBusy('refresh-buckets', 'Listing buckets for ${profile.name}...',
         () async {
       await _guard('Buckets', () async {
@@ -943,7 +1131,7 @@ class AppController extends ChangeNotifier {
           profileId: profile.id,
           source: 'bucket-browser',
         );
-        if (listingGeneration != _listingGeneration) {
+        if (!current() || listingGeneration != _listingGeneration) {
           _listingCancelled = true;
           return;
         }
@@ -952,7 +1140,7 @@ class AppController extends ChangeNotifier {
                   engineId: activeEngineId,
                   profile: profile,
                 ));
-        if (listingGeneration != _listingGeneration) {
+        if (!current() || listingGeneration != _listingGeneration) {
           _listingCancelled = true;
           _appendBusyTaskLine(
             'refresh-buckets',
@@ -965,6 +1153,7 @@ class AppController extends ChangeNotifier {
             ? (buckets.isEmpty ? null : buckets.first)
             : (_bucketByName(previousBucketName) ??
                 (buckets.isEmpty ? null : buckets.first));
+        if (previousBucketName != selectedBucket?.name) _clearBucket();
         adminState = null;
         benchmarkDraft = benchmarkDraft.copyWith(
           profileId: profile.id,
@@ -1002,7 +1191,9 @@ class AppController extends ChangeNotifier {
           );
         }
         await refreshObjects(prefix: currentPrefix);
-        if (!_listingCancelled) {
+        if (current() &&
+            !_listingCancelled &&
+            ActionScope.current?.isCancelled != true) {
           await refreshBucketAdminState(cancellableListing: true);
         }
       });
@@ -1014,21 +1205,23 @@ class AppController extends ChangeNotifier {
     final profile = selectedProfile;
     final bucket = selectedBucket;
     if (profile == null || bucket == null) {
-      objects = const [];
-      versions = const [];
-      versionCursor = const ListCursor(value: null, hasMore: false);
-      objectCursor = const ListCursor(value: null, hasMore: false);
-      listAllKeys = false;
-      selectedObject = null;
-      selectedObjectDetails = null;
-      selectedObjectPreview = null;
-      objectListingError = null;
+      _clearRows();
       notifyListeners();
       return;
     }
     final previousPrefix = currentPrefix;
     final nextPrefix = prefix ?? currentPrefix;
-    if (nextPrefix != currentPrefix) objectSelection.clear();
+    if (nextPrefix != currentPrefix) _clearRows();
+    final revision = _listing.revision;
+    final engine = activeEngineId;
+    final flat = flatView;
+    bool current() =>
+        _listing.revision == revision &&
+        activeEngineId == engine &&
+        flatView == flat &&
+        sameStorageTarget(profile, selectedProfile) &&
+        selectedBucket?.name == bucket.name &&
+        currentPrefix == nextPrefix;
     final previousSelectionKey = selectedObject?.key;
     await _runBusy(
         'refresh-objects',
@@ -1060,27 +1253,19 @@ class AppController extends ChangeNotifier {
           fetchFirstPageWithoutCursor: true,
         ).onError<EngineException>((error, stackTrace) {
           // Ignore late failures from a bucket or prefix the user has left.
-          if (selectedProfile?.id == profile.id &&
-              selectedBucket?.name == bucket.name &&
-              currentPrefix == nextPrefix) {
-            objectListingError = '${error.code.displayLabel}: ${error.message}';
-          }
+          if (!current()) throw const ListingCancelled();
+          objectListingError = '${error.code.displayLabel}: ${error.message}';
           Error.throwWithStackTrace(error, stackTrace);
         });
-        if (selectedProfile?.id != profile.id ||
-            selectedBucket?.name != bucket.name ||
-            currentPrefix != nextPrefix) {
-          return;
-        }
+        if (!current()) return;
         if (_listingCancelled &&
             page.pageNumber == 0 &&
             previousPrefix == nextPrefix) {
           _showListingCancelled();
           return;
         }
-        objects = page.items;
+        _commitListing(page);
         objectSelection.retain(objects.map((o) => o.key));
-        objectCursor = page.cursor;
         final pageNumber = page.pageNumber;
         _resetObjectPagination();
         selectedObject = previousSelectionKey == null
@@ -1090,6 +1275,7 @@ class AppController extends ChangeNotifier {
           _showListingCancelled();
           return;
         }
+        if (page.warning != null) return;
         if (objects.isEmpty) {
           bannerMessage = 'No objects found in ${bucket.name}.';
           _addEvent(
@@ -1121,6 +1307,9 @@ class AppController extends ChangeNotifier {
   Future<void> listAllObjectsForCurrentBucket(
       {bool all = true, bool nextWindow = false}) async {
     final operationPrefix = currentPrefix;
+    final revision = _listing.revision;
+    final engine = activeEngineId;
+    final flat = flatView;
     final profile = selectedProfile;
     final bucket = selectedBucket;
     if (profile == null || bucket == null) {
@@ -1147,15 +1336,21 @@ class AppController extends ChangeNotifier {
             listAll: all,
             fetchFirstPageWithoutCursor: false,
           );
-          if (selectedProfile?.id != profile.id ||
+          if (revision != _listing.revision ||
+              engine != activeEngineId ||
+              flat != flatView ||
+              !sameStorageTarget(profile, selectedProfile) ||
               selectedBucket?.name != bucket.name ||
               currentPrefix != operationPrefix) {
             return;
           }
-          objects = page.items;
+          if (_listingCancelled && nextWindow && page.items.isEmpty) {
+            _showListingCancelled();
+            return;
+          }
+          _commitListing(page);
           objectSelection.retain(objects.map((o) => o.key));
-          objectCursor = page.cursor;
-          final cursor = page.cursor;
+          final cursor = objectCursor;
           final pageNumber = page.pageNumber;
           _resetObjectPagination();
           selectedObject = previousSelectionKey == null
@@ -1165,6 +1360,7 @@ class AppController extends ChangeNotifier {
             _showListingCancelled();
             return;
           }
+          if (page.warning != null) return;
           bannerMessage = cursor.hasMore
               ? 'Listed ${objects.length} objects in ${bucket.name}. More are available.'
               : 'Listed all ${objects.length} objects in ${bucket.name}.';
@@ -1188,8 +1384,7 @@ class AppController extends ChangeNotifier {
   /// start so a cancel of this run cannot be undone by a later run, appends
   /// per-page progress lines to the active 'refresh-objects' task, and returns
   /// the accumulated items with the final cursor.
-  Future<({List<ObjectEntry> items, ListCursor cursor, int pageNumber})>
-      _pageThroughObjects({
+  Future<ListingWindow> _pageThroughObjects({
     required EndpointProfile profile,
     required BucketSummary bucket,
     required List<ObjectEntry> initialItems,
@@ -1199,23 +1394,32 @@ class AppController extends ChangeNotifier {
     required bool fetchFirstPageWithoutCursor,
   }) async {
     _listingCancelled = false;
-    listingBudgetReached = false;
     final listingGeneration = ++_listingGeneration;
-    final allItems = initialItems;
     final prefix = currentPrefix;
     final engineId = activeEngineId;
     final isFlat = flatView;
-    var keyCharacters = allItems.fold<int>(0, (n, o) => n + o.key.length);
-    var cursor = initialCursor;
+    final window = ListingWindow(
+        settings.performance.listingWindowObjects,
+        initialItems,
+        fetchFirstPageWithoutCursor || _listing.remainder.isEmpty
+            ? initialCursor
+            : _listing.providerCursor ?? initialCursor,
+        initialPageNumber,
+        visited: fetchFirstPageWithoutCursor
+            ? {}
+            : {
+                ..._listing.visited,
+                if (initialCursor.value != null) initialCursor.value!
+              });
+    final allItems = window.items;
     var pageNumber = initialPageNumber;
-    var isFirstIteration = true;
-    final visitedCursors = <String>{
-      if (initialCursor.value != null) initialCursor.value!
-    };
-    while (fetchFirstPageWithoutCursor || cursor.hasMore) {
-      if (allItems.length >= settings.performance.listingWindowObjects ||
-          keyCharacters >= 16 * 1024 * 1024) {
-        listingBudgetReached = true;
+    var first = fetchFirstPageWithoutCursor;
+    if (!first && _listing.remainder.isNotEmpty) {
+      window.append(_listing.remainder);
+      if (!listAll) return window;
+    }
+    while (first || window.cursor.hasMore) {
+      if (window.full) {
         _appendBusyTaskLine('refresh-objects',
             'Listing memory budget reached. Continue with the next window to release loaded rows.');
         break;
@@ -1228,8 +1432,7 @@ class AppController extends ChangeNotifier {
         );
         break;
       }
-      final useCursor =
-          fetchFirstPageWithoutCursor && isFirstIteration ? null : cursor;
+      final useCursor = first ? null : window.cursor;
       late final ObjectListResult objectResult;
       try {
         objectResult = await _awaitListing(() => _engineService.listObjects(
@@ -1250,26 +1453,18 @@ class AppController extends ChangeNotifier {
         _listingCancelled = true;
         break;
       }
-      isFirstIteration = false;
-      pageNumber += 1;
-      allItems.addAll(objectResult.items);
+      first = false;
+      window.pageNumber = ++pageNumber;
+      window.append(objectResult.items);
       _listingLoadedCount = allItems.length;
-      keyCharacters +=
-          objectResult.items.fold<int>(0, (n, o) => n + o.key.length);
-      cursor = objectResult.cursor;
+      final cursor = window.cursor = objectResult.cursor;
       if (cursor.hasMore &&
           (cursor.value == null ||
               cursor.value!.isEmpty ||
-              !visitedCursors.add(cursor.value!))) {
-        objectListingError =
-            'The endpoint returned a missing or repeated continuation token. Partial results are retained.';
-        _appendBusyTaskLine('refresh-objects', objectListingError!);
-        _addEvent(
-            level: 'WARN',
-            category: 'Objects',
-            message: objectListingError!,
-            source: 'object-browser');
-        cursor = const ListCursor(value: null, hasMore: false);
+              !window.visited.add(cursor.value!))) {
+        window.warning =
+            'Partial listing. The endpoint returned a missing or repeated continuation token.';
+        window.cursor = const ListCursor(value: null, hasMore: false);
         break;
       }
       _appendBusyTaskLine(
@@ -1287,12 +1482,39 @@ class AppController extends ChangeNotifier {
         break;
       }
     }
-    return (items: allItems, cursor: cursor, pageNumber: pageNumber);
+    return window;
+  }
+
+  void _commitListing(ListingWindow window) {
+    window.commit(_listing);
+    objects = window.items;
+    objectCursor = window.remainder.isEmpty
+        ? window.cursor
+        : ListCursor(value: window.cursor.value, hasMore: true);
+    listingBudgetReached = window.full && window.hasMore;
+    objectListingError = window.warning;
+    if (window.warning != null) {
+      final message = window.warning!;
+      _appendBusyTaskLine('refresh-objects', message);
+      ActionScope.current?.failure = message;
+      bannerMessage = message;
+      bannerSeverity = BannerSeverity.warning;
+      _addEvent(
+          level: 'WARN',
+          category: 'Objects',
+          message: message,
+          source: 'object-browser');
+    }
   }
 
   Future<void> setSelectedBucket(BucketSummary bucket) async {
     _cancelTextPreview();
+    _supersedeReads(const ['select-bucket', 'refresh-buckets']);
+    if (selectedBucket?.name != bucket.name || currentPrefix.isNotEmpty) {
+      _clearBucket();
+    }
     objectSelection.clear();
+    final revision = _listing.revision;
     await _runBusy('select-bucket', 'Loading bucket ${bucket.name}...',
         () async {
       selectedBucket = bucket;
@@ -1313,7 +1535,9 @@ class AppController extends ChangeNotifier {
         source: 'bucket-browser',
       );
       await refreshObjects();
-      if (!_listingCancelled) {
+      if (revision == _listing.revision &&
+          !_listingCancelled &&
+          ActionScope.current?.isCancelled != true) {
         await refreshBucketAdminState(cancellableListing: true);
       }
     });
@@ -1329,6 +1553,7 @@ class AppController extends ChangeNotifier {
       return;
     }
 
+    final revision = _listing.revision;
     await _runBusy('create-bucket', 'Creating bucket $bucketName...', () async {
       await _guard('Buckets', () async {
         final created = await _engineService.createBucket(
@@ -1338,6 +1563,10 @@ class AppController extends ChangeNotifier {
           enableVersioning: enableVersioning,
           enableObjectLock: enableObjectLock,
         );
+        if (revision != _listing.revision ||
+            !sameStorageTarget(profile, selectedProfile)) {
+          return;
+        }
         buckets = [
           created,
           ...buckets.where((bucket) => bucket.name != created.name),
@@ -1363,6 +1592,7 @@ class AppController extends ChangeNotifier {
     bool openFolderOnSelect = true,
     bool loadArtifacts = true,
   }) async {
+    if (!_listing.containsRow(objects, object)) return;
     if (openFolderOnSelect && object.isFolder && !flatView) {
       await openFolder(object);
       return;
@@ -1402,6 +1632,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> toggleFlatView(bool value) async {
+    if (flatView != value) _clearRows();
     flatView = value;
     _addEvent(
       level: 'INFO',
@@ -1414,7 +1645,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> openFolder(ObjectEntry folder) async {
-    if (!folder.isFolder) {
+    if (!folder.isFolder || !_listing.containsRow(objects, folder)) {
       return;
     }
     _addEvent(
@@ -1449,10 +1680,13 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> applyObjectFilter(String value, {bool log = true}) async {
+    final request = ++_filterRequest;
+    _invalidFilterDraft = false;
     if (objectFilterMode == BrowserFilterMode.regex) {
       try {
         RegExp(value);
       } on FormatException catch (error) {
+        _invalidFilterDraft = true;
         objectFilterError = 'Invalid regular expression: ${error.message}';
         notifyListeners();
         return;
@@ -1460,6 +1694,7 @@ class AppController extends ChangeNotifier {
       // Backtracking regexes run synchronously in Dart. Limit the accepted
       // expression size until the isolated filter worker validates execution.
       if (value.length > 256) {
+        _invalidFilterDraft = true;
         objectFilterError =
             'Use a regular expression of at most 256 characters.';
         notifyListeners();
@@ -1481,12 +1716,25 @@ class AppController extends ChangeNotifier {
     }
     if (objectFilterMode == BrowserFilterMode.prefix) {
       try {
-        await refreshObjects(prefix: await _storedListingPrefix(value));
-        objectFilterValue = value;
+        _pendingPrefix = true;
+        final prefix = await _storedListingPrefix(value);
+        if (request != _filterRequest ||
+            objectFilterMode != BrowserFilterMode.prefix) {
+          return;
+        }
+        await refreshObjects(prefix: prefix);
+        if (currentPrefix == prefix &&
+            objectFilterMode == BrowserFilterMode.prefix) {
+          objectFilterValue = value;
+        }
       } catch (error) {
+        if (request != _filterRequest) return;
+        _invalidFilterDraft = true;
         objectFilterError = error is FormatException
             ? error.message
             : 'Cannot translate this prefix.';
+      } finally {
+        if (request == _filterRequest) _pendingPrefix = false;
       }
       notifyListeners();
       return;
@@ -1495,8 +1743,11 @@ class AppController extends ChangeNotifier {
   }
 
   void setObjectFilterMode(BrowserFilterMode mode) {
+    _pendingPrefix = false;
+    _invalidFilterDraft = false;
     objectFilterError = null;
     objectSelection.clear();
+    _filterRequest++;
     objectFilterMode = mode;
     objectPage = 1;
     if (mode == BrowserFilterMode.prefix) {
@@ -1736,6 +1987,7 @@ class AppController extends ChangeNotifier {
     final profile = selectedProfile;
     final bucket = selectedBucket;
     final object = selectedObject;
+    final revision = listingRevision;
     if (profile == null || bucket == null || keys.isEmpty) {
       return;
     }
@@ -1763,7 +2015,8 @@ class AppController extends ChangeNotifier {
           objectKey: object?.key,
           source: 'object-browser',
         );
-        if (selectedProfile?.id != profile.id ||
+        if (revision != listingRevision ||
+            !sameStorageTarget(profile, selectedProfile) ||
             selectedBucket?.name != bucket.name) {
           return;
         }
@@ -1802,14 +2055,29 @@ class AppController extends ChangeNotifier {
       return;
     }
     final profile = uploadTarget.profile;
+    final liveProfile =
+        profiles.where((item) => item.id == profile.id).firstOrNull;
+    if (target != null &&
+        (liveProfile == null ||
+            !sameStorageTarget(liveProfile, profile) ||
+            liveProfile.uploadEncryption != profile.uploadEncryption ||
+            !listEquals(liveProfile.clientEncryptionRules,
+                profile.clientEncryptionRules))) {
+      showBannerMessage(
+          'The upload connection changed. Select the files again.',
+          severity: BannerSeverity.warning);
+      return;
+    }
     final bucket = uploadTarget.bucketName;
     final requestEngine = uploadTarget.engineId;
     final requestPrefix = uploadTarget.prefix;
+    final route = _route(profile.id, bucket, requestEngine);
     await _runPreparingTransfer(
         TransferStatusDirection.upload, filePaths.length, () async {
       await _guard('Transfers', () async {
         // Engines may read a name differently from how it is matched here.
         for (final path in filePaths) {
+          ActionScope.current?.check();
           final name = objectKeyByPath[path] ?? p.basename(path);
           if (vaultTargetIsAmbiguous(
               profile.clientEncryptionRules, bucket, '$requestPrefix$name',
@@ -1828,6 +2096,7 @@ class AppController extends ChangeNotifier {
         );
         if (vaultUpload) {
           for (final path in filePaths) {
+            ActionScope.current?.check();
             final rule = matchingClientEncryptionRule(
                 profile.clientEncryptionRules,
                 bucket,
@@ -1843,18 +2112,20 @@ class AppController extends ChangeNotifier {
           }
           await _requireClientEncryptionCapability(profile, requestEngine);
         }
+        ActionScope.current?.check();
         if (filePaths.length > 1 || vaultUpload) {
-          await _startUploadBatch(uploadTarget, filePaths, objectKeyByPath);
+          await _startUploadBatch(
+              uploadTarget, filePaths, objectKeyByPath, route);
           return;
         }
         final uploadChunkMiB = await _uploadChunkSizeMiB(filePaths);
+        final encryption =
+            await _effectiveUploadEncryption(profile, requestEngine);
+        ActionScope.current?.check();
         final job = await _engineService.startUpload(
           engineId: requestEngine,
           profile: profile,
-          encryption: await _effectiveUploadEncryption(
-            profile,
-            requestEngine,
-          ),
+          encryption: encryption,
           bucketName: bucket,
           prefix: requestPrefix,
           filePaths: filePaths,
@@ -1869,18 +2140,23 @@ class AppController extends ChangeNotifier {
           prefix: requestPrefix,
           listAll: uploadTarget.listAll,
         );
-        _registerUploadRetry(job.id, profile.id, bucket, requestEngine,
-            requestPrefix, filePaths, objectKeyByPath);
+        _retryTransfers[job.id] = TransferRetry.upload(route, requestPrefix, [
+          (
+            path: filePaths.single,
+            relativePath: objectKeyByPath[filePaths.single]
+          )
+        ]);
         transferJobs = [job, ...transferJobs];
         _trackTransferJob(job);
         _maybeRelistAfterUpload(job);
         bannerTaskId = job.id;
         bannerMessage = transferBannerMessage(job);
-        bannerSeverity = job.status == 'failed'
-            ? BannerSeverity.error
-            : job.status == 'completed'
-                ? BannerSeverity.success
-                : BannerSeverity.info;
+        bannerSeverity =
+            const {'failed', 'error', 'unknown'}.contains(job.status)
+                ? BannerSeverity.error
+                : job.status == 'completed'
+                    ? BannerSeverity.success
+                    : BannerSeverity.info;
         _addEvent(
           level: 'INFO',
           category: 'Transfers',
@@ -1893,30 +2169,6 @@ class AppController extends ChangeNotifier {
         );
       });
     }, engineId: requestEngine);
-  }
-
-  void _registerUploadRetry(
-      String id,
-      String profileId,
-      String bucket,
-      String engine,
-      String prefix,
-      List<String> paths,
-      Map<String, String> keys) {
-    final files = List<String>.of(paths);
-    final mapping = Map<String, String>.of(keys);
-    _retryTransfers[id] = () async {
-      if (selectedProfile?.id != profileId ||
-          selectedBucket?.name != bucket ||
-          activeEngineId != engine ||
-          currentPrefix != prefix) {
-        showBannerMessage(
-            'Open the original upload connection, engine, bucket and prefix before retrying.',
-            severity: BannerSeverity.warning);
-        return;
-      }
-      await startSampleUpload(files, objectKeyByPath: mapping);
-    };
   }
 
   Future<int> _uploadChunkSizeMiB(List<String> filePaths) async {
@@ -1936,14 +2188,15 @@ class AppController extends ChangeNotifier {
   UploadBatch? _uploadBatch;
   DownloadBatch? _downloadBatch;
 
-  Future<void> _startUploadBatch(
-      UploadTarget target, List<String> paths, Map<String, String> keys) async {
+  Future<void> _startUploadBatch(UploadTarget target, List<String> paths,
+      Map<String, String> keys, RetryRoute route) async {
     final id = 'upload-batch-${DateTime.now().microsecondsSinceEpoch}';
     final profile = target.profile;
     final bucket = target.bucketName;
     final engineId = target.engineId;
     final prefix = target.prefix;
-    _registerUploadRetry(id, profile.id, bucket, engineId, prefix, paths, keys);
+    final failed = <UploadSource>[];
+    final unstarted = <UploadSource>[];
     late final UploadBatch batch;
     batch = UploadBatch(
         id: id,
@@ -1962,12 +2215,27 @@ class AppController extends ChangeNotifier {
         objectKeys: Map.of(keys),
         settings: settings,
         onUpdate: (job) {
+          if (job.status == 'failed' || job.status == 'cancelled') {
+            if (failed.isNotEmpty) {
+              _retryTransfers[id] = TransferRetry.upload(route, prefix, failed);
+            }
+            if (unstarted.isNotEmpty) {
+              _unstartedTransfers[id] =
+                  TransferRetry.upload(route, prefix, unstarted);
+            }
+          }
           _jobEngineOwners[job.id] = engineId;
           bannerTaskId = id;
           _replaceTransfer(job);
           _trackTransferJob(job);
         },
         onFile: (index, path, status, message, job) {
+          if (status == 'failed' ||
+              status == 'error' ||
+              status == 'not started') {
+            final group = status == 'not started' ? unstarted : failed;
+            group.add((path: path, relativePath: batch.objectKeys[path]));
+          }
           final targetKey = batch.storedKeyFor(path);
           final nameEncrypted = matchingClientEncryptionRule(
                       profile.clientEncryptionRules, bucket, targetKey)
@@ -1992,7 +2260,7 @@ class AppController extends ChangeNotifier {
                 if (job != null) 'partsCompleted': job.partsCompleted,
                 if (job != null) 'partsTotal': job.partsTotal
               });
-          notifyListeners();
+          _notifyBusyLineAppended();
         });
     final scope = ActionScope.current;
     await batch.prepare();
@@ -2040,6 +2308,15 @@ class AppController extends ChangeNotifier {
     String? key,
     bool encryptedCopy = false,
     List<String>? keysOverride,
+  }) =>
+      _startDownload(
+          key: key, encryptedCopy: encryptedCopy, keysOverride: keysOverride);
+
+  Future<void> _startDownload({
+    String? key,
+    required bool encryptedCopy,
+    List<String>? keysOverride,
+    DownloadOptions? options,
   }) async {
     final profile = selectedProfile;
     final bucket = selectedBucket;
@@ -2057,11 +2334,16 @@ class AppController extends ChangeNotifier {
         () async {
       await _guard('Transfers', () async {
         final retryEngine = activeEngineId;
-        final retryDestination = settings.downloadPath;
-        final retryConflictPolicy =
-            AppPlatform.isMobile ? 'keepBoth' : settings.downloadConflictPolicy;
-        final retryThreshold = settings.multipartThresholdMiB;
-        final retryChunk = settings.multipartChunkMiB;
+        final route = _route(profile.id, bucket.name, retryEngine);
+        final destination = options ??
+            (
+              path: settings.downloadPath,
+              conflict: AppPlatform.isMobile
+                  ? 'keepBoth'
+                  : settings.downloadConflictPolicy,
+              threshold: settings.multipartThresholdMiB,
+              chunk: settings.multipartChunkMiB,
+            );
         final hasClientObjects = !encryptedCopy &&
             keys.any(
               (downloadKey) =>
@@ -2079,14 +2361,16 @@ class AppController extends ChangeNotifier {
               profile,
               bucket.name,
               keys.single,
-              retryEngine,
+              route,
+              destination,
             );
           } else {
             await _startClientDownloadBatch(
               profile,
               bucket.name,
               List.of(keys),
-              retryEngine,
+              route,
+              destination,
             );
           }
           return;
@@ -2107,55 +2391,25 @@ class AppController extends ChangeNotifier {
             profile: profile,
             bucketName: bucket.name,
             keys: retryKeys,
-            destinationPath: retryDestination,
-            conflictPolicy: retryConflictPolicy,
-            multipartThresholdMiB: retryThreshold,
-            multipartChunkMiB: retryChunk,
+            destinationPath: destination.path,
+            conflictPolicy: destination.conflict,
+            multipartThresholdMiB: destination.threshold,
+            multipartChunkMiB: destination.chunk,
           );
-          Future<void> replay() async {
-            if (activeEngineId != retryEngine ||
-                selectedProfile?.id != profile.id ||
-                selectedBucket?.name != bucket.name) {
-              showBannerMessage(
-                  'Select the original connection, engine and bucket before retrying.',
-                  severity: BannerSeverity.warning);
-              return;
-            }
-            await _runPreparingTransfer(TransferStatusDirection.download,
-                retryKeys.length, () => _guard('Transfers', () async {
-              final next = await _engineService.startDownload(
-                  encryption: await _downloadEncryption(
-                    selectedProfile!,
-                    bucket.name,
-                    retryKeys,
-                  ),
-                  engineId: retryEngine,
-                  profile: selectedProfile!,
-                  bucketName: bucket.name,
-                  keys: retryKeys,
-                  destinationPath: retryDestination,
-                  conflictPolicy: retryConflictPolicy,
-                  multipartThresholdMiB: retryThreshold,
-                  multipartChunkMiB: retryChunk);
-              _retryTransfers[next.id] = replay;
-              transferJobs = [next, ...transferJobs];
-              bannerTaskId = next.id;
-              _trackTransferJob(next);
-            }), engineId: retryEngine);
-          }
-
-          _retryTransfers[job.id] = replay;
+          _retryTransfers[job.id] = TransferRetry.download(
+              route, retryKeys, destination, encryptedCopy);
           transferJobs = [job, ...transferJobs];
           _trackTransferJob(job);
           bannerTaskId = job.id;
           bannerMessage = transferBannerMessage(job);
-          bannerSeverity = job.status == 'failed'
-              ? BannerSeverity.error
-              : job.status == 'completed'
-                  ? BannerSeverity.success
-                  : BannerSeverity.info;
+          bannerSeverity =
+              const {'failed', 'error', 'unknown'}.contains(job.status)
+                  ? BannerSeverity.error
+                  : job.status == 'completed'
+                      ? BannerSeverity.success
+                      : BannerSeverity.info;
           final destinationLabel =
-              AppPlatform.isMobile ? 'Downloads' : settings.downloadPath;
+              AppPlatform.isMobile ? 'Downloads' : destination.path;
           _addEvent(
             level: 'INFO',
             category: 'Transfers',
@@ -2181,6 +2435,7 @@ class AppController extends ChangeNotifier {
         engineId: _jobEngineOwners[jobId] ?? activeEngineId,
         jobId: jobId,
       );
+      if (isTerminalTransfer(_transfers.byId(jobId))) return;
       final job = mergeTransferControl(_transfers.byId(jobId), response);
       _replaceTransfer(job);
       _trackTransferJob(job);
@@ -2205,6 +2460,7 @@ class AppController extends ChangeNotifier {
         engineId: _jobEngineOwners[jobId] ?? activeEngineId,
         jobId: jobId,
       );
+      if (isTerminalTransfer(_transfers.byId(jobId))) return;
       final job = mergeTransferControl(_transfers.byId(jobId), response);
       _replaceTransfer(job);
       _addEvent(
@@ -2226,27 +2482,24 @@ class AppController extends ChangeNotifier {
       cancelForegroundTransfer(job.direction);
       return;
     }
-    await _runTransferControl(
-        jobId,
-        'cancel',
-        () => _guard('Transfers', () async {
-              final response = await _engineService.cancelTransfer(
-                engineId: _jobEngineOwners[jobId] ?? activeEngineId,
-                jobId: jobId,
-              );
-              final job =
-                  mergeTransferControl(_transfers.byId(jobId), response);
-              _replaceTransfer(job);
-              _addEvent(
-                level: 'INFO',
-                category: 'Transfers',
-                message: 'Transfer $jobId: ${job.status}.',
-                includeSelectionContext: true,
-                source: 'task-tray',
-              );
-              _trackTransferJob(job);
-              notifyListeners();
-            }));
+    await _runTransferControl(jobId, 'cancel', () async {
+      final response = await _engineService.cancelTransfer(
+        engineId: _jobEngineOwners[jobId] ?? activeEngineId,
+        jobId: jobId,
+      );
+      if (isTerminalTransfer(_transfers.byId(jobId))) return;
+      final job = mergeTransferControl(_transfers.byId(jobId), response);
+      _replaceTransfer(job);
+      _addEvent(
+        level: 'INFO',
+        category: 'Transfers',
+        message: 'Transfer $jobId: ${job.status}.',
+        includeSelectionContext: true,
+        source: 'task-tray',
+      );
+      _trackTransferJob(job);
+      notifyListeners();
+    });
   }
 
   bool canCancelForegroundTransfer(String direction) {
@@ -2300,8 +2553,18 @@ class AppController extends ChangeNotifier {
             'resume' => 'Resuming $verb…',
             _ => 'Stopping $verb…',
           };
-    final errors = _guardErrorSequence;
-    await _runBusy('control-$jobId', busyMessage, operation,
+    ActionScope? control;
+    await _runBusy('control-$jobId', busyMessage, () async {
+      control = ActionScope.current;
+      await _guard('Transfers', () async {
+        try {
+          await operation();
+        } catch (_) {
+          // A terminal update may have won the race with a control request.
+          if (!isTerminalTransfer(_transfers.byId(jobId))) rethrow;
+        }
+      });
+    },
         trackTask: false,
         doneMessage: follows ? (doneMessage ?? busyMessage) : doneMessage,
         keepBannerTaskId: follows ? jobId : null);
@@ -2309,7 +2572,9 @@ class AppController extends ChangeNotifier {
     if (!follows ||
         current == null ||
         bannerTaskId != jobId ||
-        _guardErrorSequence != errors) {
+        control == null ||
+        control!.failure != null ||
+        control!.owner != _bannerOwner) {
       return;
     }
     bannerMessage = transferBannerMessage(current);
@@ -2561,6 +2826,7 @@ class AppController extends ChangeNotifier {
     }
     final taskId = _nextTaskId('put-testdata');
     final scope = ActionScope(engineId: activeEngineId);
+    if (ActionScope.current == null) _bannerOwner = scope.owner;
     _actionScopes[taskId] = scope;
     _jobEngineOwners[taskId] = activeEngineId;
     await scope.run(() => _guard('Tools', () async {
@@ -2655,6 +2921,7 @@ class AppController extends ChangeNotifier {
     }
     final taskId = _nextTaskId('delete-all');
     final scope = ActionScope(engineId: activeEngineId);
+    if (ActionScope.current == null) _bannerOwner = scope.owner;
     _actionScopes[taskId] = scope;
     _jobEngineOwners[taskId] = activeEngineId;
     await scope.run(() => _guard('Tools', () async {
@@ -3085,6 +3352,7 @@ class AppController extends ChangeNotifier {
   }
 
   void updateProfile(EndpointProfile profile) {
+    _retireRetries(profile.id);
     profile = normalizeEndpointProfile(profile);
     if (!profiles.contains(profile)) {
       persistenceState.recordProfile(profile.id, false);
@@ -3101,6 +3369,9 @@ class AppController extends ChangeNotifier {
       _ensureKeyFileSync();
     }
     if (selectedProfile?.id == profile.id) {
+      if (!sameStorageTarget(profile, selectedProfile)) {
+        _changeConnection(profile);
+      }
       selectedProfile = profile;
       testDataConfig = testDataConfig.copyWith(
         endpointUrl: profile.endpointUrl,
@@ -3330,6 +3601,7 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> deleteProfile(String profileId) async {
+    _retireRetries(profileId);
     profileDrafts.remove(profileId);
     profileDraftBases.remove(profileId);
     invalidProfileDrafts.remove(profileId);
@@ -3339,7 +3611,7 @@ class AppController extends ChangeNotifier {
       _keyFileSync = null;
     }
     if (selectedProfile?.id == profileId) {
-      selectedProfile = profiles.isEmpty ? null : profiles.first;
+      _changeConnection(profiles.isEmpty ? null : profiles.first);
       buckets = const [];
       objects = const [];
       versions = const [];
@@ -3624,6 +3896,9 @@ class AppController extends ChangeNotifier {
       for (final profile in profiles) profile.id: profile,
       for (final profile in importedProfiles) profile.id: profile,
     };
+    for (final profile in importedProfiles) {
+      _retireRetries(profile.id);
+    }
     profiles = mergedById.values.toList()
       ..sort((left, right) =>
           left.name.toLowerCase().compareTo(right.name.toLowerCase()));
@@ -3634,9 +3909,13 @@ class AppController extends ChangeNotifier {
         : (importedProfiles.isNotEmpty
             ? importedProfiles.first.id
             : (profiles.isEmpty ? null : profiles.first.id));
-    selectedProfile = nextSelectedId == null
+    final importedSelection = nextSelectedId == null
         ? null
         : profiles.firstWhere((profile) => profile.id == nextSelectedId);
+    if (!sameStorageTarget(importedSelection, selectedProfile)) {
+      _changeConnection(importedSelection);
+    }
+    selectedProfile = importedSelection;
     final persisted = await _persistState(
       explicitProfileIds: importedProfiles.map((profile) => profile.id).toSet(),
       allowCredentialStoreRecovery: containsImportedCredentials,
@@ -3676,6 +3955,7 @@ class AppController extends ChangeNotifier {
     String source = 'app',
     BannerSeverity severity = BannerSeverity.info,
   }) {
+    if (ActionScope.current == null) _bannerOwner = null;
     bannerMessage = message;
     bannerSeverity = severity;
     bannerTaskId = null;
@@ -3771,6 +4051,7 @@ class AppController extends ChangeNotifier {
   }
 
   void clearBanner() {
+    if (ActionScope.current == null) _bannerOwner = null;
     bannerMessage = null;
     bannerTaskId = null;
     notifyListeners();
@@ -3782,10 +4063,10 @@ class AppController extends ChangeNotifier {
   }
 
   late final ObjectQuery _objectQuery = ObjectQuery((error) {
-    objectFilterError = error;
+    if (!_invalidFilterDraft) objectFilterError = error;
     notifyListeners();
   });
-  bool get filteringObjects => _objectQuery.loading;
+  bool get filteringObjects => _pendingPrefix || _objectQuery.loading;
   List<ObjectEntry> get visibleObjects => _objectQuery.resolve(
       objects,
       objectFilterMode,
@@ -3915,24 +4196,70 @@ class AppController extends ChangeNotifier {
     return results;
   }
 
-  final Map<String, Future<void> Function()> _retryTransfers = {};
-  bool canRetryTask(BrowserTaskRecord task) =>
-      task.isFailedLike &&
-      _retryTransfers.containsKey(task.id) &&
-      task.profileId == selectedProfile?.id &&
-      task.bucketName == selectedBucket?.name;
-  Future<void> retryTask(BrowserTaskRecord task) async {
-    if (!canRetryTask(task) || isBusy('retry-${task.id}')) return;
+  final _profileRevisions = <String, int>{};
+  final _retryTransfers = <String, TransferRetry>{};
+  final _unstartedTransfers = <String, TransferRetry>{};
+
+  RetryRoute _route(String profileId, String bucket, String engine) => (
+        profileId: profileId,
+        bucket: bucket,
+        engine: engine,
+        revision: _profileRevisions[profileId] ?? 0
+      );
+
+  void _retireRetries(String profileId) {
+    _profileRevisions[profileId] = (_profileRevisions[profileId] ?? 0) + 1;
+    _retryTransfers
+        .removeWhere((_, retry) => retry.route.profileId == profileId);
+    _unstartedTransfers
+        .removeWhere((_, retry) => retry.route.profileId == profileId);
+  }
+
+  int retryCount(BrowserTaskRecord task, {bool unstarted = false}) {
+    final retry = (unstarted ? _unstartedTransfers : _retryTransfers)[task.id];
+    final profile = selectedProfile;
+    final bucket = selectedBucket;
+    if (!task.isFailedLike ||
+        task.status == 'unknown' ||
+        retry == null ||
+        profile == null ||
+        bucket == null ||
+        retry.route != _route(profile.id, bucket.name, activeEngineId) ||
+        (retry.prefix != null && retry.prefix != currentPrefix)) {
+      return 0;
+    }
+    return retry.count;
+  }
+
+  bool canRetryTask(BrowserTaskRecord task) => retryCount(task) > 0;
+  Future<void> retryTask(BrowserTaskRecord task,
+      {bool unstarted = false}) async {
+    if (retryCount(task, unstarted: unstarted) == 0 ||
+        isBusy('retry-${task.id}')) {
+      return;
+    }
+    final entries = unstarted ? _unstartedTransfers : _retryTransfers;
+    final retry = entries[task.id]!;
     await _runBusy('retry-${task.id}', 'Retrying ${task.label}...', () async {
-      final before = browserTasks.map((t) => t.id).toSet();
-      await _retryTransfers[task.id]!();
-      final next = browserTasks
-          .where((t) =>
-              t.kind == BrowserTaskKind.transfer && !before.contains(t.id))
-          .firstOrNull;
-      if (next != null) {
-        _upsertTask(task.copyWith(
-            outputLines: [...task.outputLines, 'Retried as ${next.id}']));
+      final owner = ActionScope.current!;
+      if (retry.options != null) {
+        await _startDownload(
+            keysOverride: retry.keys,
+            options: retry.options,
+            encryptedCopy: retry.encryptedCopy);
+      } else {
+        await startSampleUpload([
+          for (final file in retry.sources) file.path
+        ], objectKeyByPath: {
+          for (final file in retry.sources)
+            if (file.relativePath != null) file.path: file.relativePath!
+        });
+      }
+      final next = owner.transferId;
+      if (next != null && _taskById(task.id) != null) {
+        if (identical(entries[task.id], retry)) entries.remove(task.id);
+        _upsertTask(task
+            .copyWith(outputLines: [...task.outputLines, 'Retried as $next']));
       }
     }, trackTask: false);
   }
@@ -3940,6 +4267,7 @@ class AppController extends ChangeNotifier {
   void clearFinishedTasks() {
     final removed = browserTasks
         .where((t) => [
+              'unknown',
               'completed',
               'failed',
               'cancelled',
@@ -3953,6 +4281,7 @@ class AppController extends ChangeNotifier {
     transferJobs = transferJobs.where((t) => !removed.contains(t.id)).toList();
     for (final id in removed) {
       _retryTransfers.remove(id);
+      _unstartedTransfers.remove(id);
       _jobEngineOwners.remove(id);
     }
     if (removed.contains(selectedTaskId)) selectedTaskId = null;
@@ -4209,7 +4538,6 @@ class AppController extends ChangeNotifier {
       message: message,
     );
     _preparingTransfer = preparing;
-    final before = _guardErrorSequence;
     ActionScope? scope;
     try {
       await _runBusy(actionKey, message, () async {
@@ -4219,7 +4547,8 @@ class AppController extends ChangeNotifier {
     } finally {
       final id = _foregroundTransferIds.remove(actionKey);
       final job = id == null ? null : _transfers.byId(id);
-      if (job != null && (scope?.isCancelled == true || before != _guardErrorSequence)) {
+      if (job != null &&
+          (scope?.isCancelled == true || scope?.failure != null)) {
         final status = scope?.outcomeUnknown == true
             ? 'unknown'
             : job.status == 'cancelling' && scope?.isCancelled == true
@@ -4700,7 +5029,6 @@ class AppController extends ChangeNotifier {
       await operation();
     } on ListingCancelled {
       _formErrors?.add(const ListingCancelled());
-      _guardErrorSequence += 1;
       if (ActionScope.current != null) {
         ActionScope.current!.cancel();
         final action = _busyTaskIds.entries
@@ -4719,10 +5047,12 @@ class AppController extends ChangeNotifier {
       }
       notifyListeners();
     } on EngineException catch (error) {
+      if (ActionScope.current?.superseded == true) return;
       _formErrors?.add(error);
-      _guardErrorSequence += 1;
-      bannerMessage = encryptionHintMessage(error.details?['encryptionHint']) ??
+      final message = encryptionHintMessage(error.details?['encryptionHint']) ??
           '${error.code.displayLabel}: ${error.message}';
+      ActionScope.current?.failure = message;
+      bannerMessage = message;
       bannerSeverity = BannerSeverity.error;
       _addEvent(
         level: 'ERROR',
@@ -4733,8 +5063,9 @@ class AppController extends ChangeNotifier {
       );
       notifyListeners();
     } catch (error) {
+      if (ActionScope.current?.superseded == true) return;
       _formErrors?.add(error);
-      _guardErrorSequence += 1;
+      ActionScope.current?.failure = error.toString();
       bannerMessage = error.toString();
       bannerSeverity = BannerSeverity.error;
       _addEvent(
@@ -4759,13 +5090,10 @@ class AppController extends ChangeNotifier {
       String? doneMessage,
       String? keepBannerTaskId,
       int? itemCount}) async {
-    // Guard against the same action running twice concurrently. There is no
-    // handle to await the in-flight run, so short-circuiting is the safe UX:
-    // it avoids double execution and never clobbers the shared busy
-    // bookkeeping (_busyActions / _busyTaskIds) for this key mid-flight.
-    // Cancellation of an in-flight listing remains robust via the listing
-    // generation token, so a superseding run can never undo a cancel.
-    if (_busyActions.contains(actionKey)) {
+    // A superseded read may still be unwinding. Only its replacement may
+    // take over its busy slot. Writes always retain duplicate protection.
+    if (_busyActions.contains(actionKey) &&
+        _actionScopes[_busyTaskIds[actionKey]]?.superseded != true) {
       _formErrors?.add(StateError(
           'This action is already in progress. Wait for it to finish.'));
       _debug(
@@ -4779,20 +5107,24 @@ class AppController extends ChangeNotifier {
     final scope = ActionScope(engineId: engineId ?? activeEngineId);
     _actionScopes[taskId] = scope;
     final startedAt = DateTime.now();
-    final guardMarker = _guardErrorSequence;
+    if (parentScope == null) {
+      _bannerOwner = scope.owner;
+    }
     _busyActions.add(actionKey);
     _busyVersion++;
     _busyTaskIds[actionKey] = taskId;
     bannerMessage = busyMessage;
     bannerTaskId = trackTask ? taskId : keepBannerTaskId;
-    _bannerActivity = (
-      kind: _activityKind(actionKey),
-      actionKey: actionKey,
-      count: itemCount,
-      done: false,
-      cancelled: false,
-      message: null,
-    );
+    if (_bannerOwner == scope.owner) {
+      _bannerActivity = (
+        kind: _activityKind(actionKey),
+        actionKey: actionKey,
+        count: itemCount,
+        done: false,
+        cancelled: false,
+        message: null,
+      );
+    }
     if (_activityKind(actionKey) == BannerActivityKind.listing) {
       _listingLoadedCount = 0;
     }
@@ -4828,8 +5160,11 @@ class AppController extends ChangeNotifier {
       uncaughtError = error;
       rethrow;
     } finally {
-      final failed =
-          uncaughtError != null || _guardErrorSequence != guardMarker;
+      final failed = uncaughtError != null || scope.failure != null;
+      parentScope?.transferId ??= scope.transferId;
+      if (failed && !scope.superseded && parentScope != null) {
+        parentScope.failure ??= scope.failure ?? 'Action failed.';
+      }
       final currentTask = trackTask ? _taskById(taskId) : null;
       if (currentTask != null) {
         final cancelled = scope.isCancelled || scope.listingCancelled;
@@ -4843,7 +5178,7 @@ class AppController extends ChangeNotifier {
             : cancelled
                 ? 'Cancelled.'
                 : failed
-                    ? (bannerMessage ?? 'Action failed.')
+                    ? (scope.failure ?? 'Action failed.')
                     : 'Completed.';
         _upsertTask(
           currentTask.copyWith(
@@ -4866,10 +5201,14 @@ class AppController extends ChangeNotifier {
       }
       _actionScopes.remove(taskId);
       scope.dispose();
-      _busyActions.remove(actionKey);
-      _busyVersion++;
-      _busyTaskIds.remove(actionKey);
-      if (!failed &&
+      if (_busyTaskIds[actionKey] == taskId) {
+        _busyActions.remove(actionKey);
+        _busyVersion++;
+        _busyTaskIds.remove(actionKey);
+      }
+      final ownsBanner = _bannerOwner == scope.owner && !scope.superseded;
+      if (ownsBanner &&
+          !failed &&
           bannerSeverity == BannerSeverity.info &&
           !(bannerTask?.isRunningLike ?? false)) {
         if (bannerMessage == busyMessage && doneMessage == null) {
@@ -4888,7 +5227,8 @@ class AppController extends ChangeNotifier {
       }
       // The activity keeps the banner only for the message it ended with.
       final activity = _bannerActivity;
-      if (activity != null &&
+      if (ownsBanner &&
+          activity != null &&
           activity.actionKey == actionKey &&
           !activity.done &&
           bannerMessage != null) {
@@ -4928,6 +5268,8 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _retryTransfers.clear();
+    _unstartedTransfers.clear();
     _clearClientPreviewBytes();
     _disposed = true;
     _keyFileSync?.dispose();
@@ -5040,7 +5382,7 @@ class AppController extends ChangeNotifier {
     if (level == 'DEBUG' && !settings.enableDebugLogging) {
       return;
     }
-    eventLog = [
+    _events.add(
       EventLogEntry(
         timestamp: DateTime.now(),
         level: level,
@@ -5063,13 +5405,7 @@ class AppController extends ChangeNotifier {
         traceHead: DiagnosticSafety.trace(traceHead),
         traceBody: DiagnosticSafety.trace(traceBody),
       ),
-      ...eventLog,
-    ];
-    // Keep the in-memory event log bounded; long sessions with API tracing
-    // enabled would otherwise grow without limit.
-    if (eventLog.length > eventLogLimit) {
-      eventLog = eventLog.sublist(0, eventLogLimit);
-    }
+    );
   }
 
   void _debug({
@@ -5107,7 +5443,7 @@ class AppController extends ChangeNotifier {
         traceHead: entry.traceHead,
         traceBody: entry.traceBody,
       );
-      notifyListeners();
+      _notifyBusyLineAppended();
     });
     _engineLogSinkAttached = true;
   }
@@ -5164,6 +5500,7 @@ class AppController extends ChangeNotifier {
             rethrow;
           }
           buckets = buckets.where((item) => item.name != bucket.name).toList();
+          _clearBucket();
           selectedBucket = buckets.isEmpty ? null : buckets.first;
           adminState = null;
           bannerMessage = 'Deleted bucket ${bucket.name}.';
@@ -5206,14 +5543,18 @@ class AppController extends ChangeNotifier {
     final profile = selectedProfile;
     final bucket = selectedBucket;
     // A duplicate action does not supersede the request already in flight.
-    if (profile != null && bucket != null && isBusy('refresh-bucket-admin')) {
+    if (profile != null &&
+        bucket != null &&
+        isBusy('refresh-bucket-admin') &&
+        _actionScopes[_busyTaskIds['refresh-bucket-admin']]?.superseded !=
+            true) {
       return;
     }
     final requestId = ++_bucketAdminRequestSequence;
     bool isCurrent() =>
         requestId == _bucketAdminRequestSequence &&
         activeEngineId == engineId &&
-        selectedProfile?.id == profile?.id &&
+        sameStorageTarget(selectedProfile, profile) &&
         selectedBucket?.name == bucket?.name;
     if (profile == null || bucket == null) {
       adminState = null;
@@ -6031,14 +6372,24 @@ class AppController extends ChangeNotifier {
     return null;
   }
 
-  void _upsertTask(BrowserTaskRecord task) => _tasks.upsert(task);
+  void _upsertTask(BrowserTaskRecord task) {
+    _countJob(_tasks.byId(task.id), -1);
+    _tasks.upsert(task);
+    _countJob(task, 1);
+  }
 
   void _trackTransferJob(TransferJob job) {
+    ActionScope.current?.transferId ??= job.id;
+    if (job.status == 'completed' || job.status == 'unknown') {
+      _retryTransfers.remove(job.id);
+      _unstartedTransfers.remove(job.id);
+    }
     _jobEngineOwners.putIfAbsent(
         job.id, () => ActionScope.current?.engineId ?? activeEngineId);
     final currentTask = _taskById(job.id);
     final prep = _busyTaskIds[job.direction];
     if (prep != null && const {'upload', 'download'}.contains(job.direction)) {
+      _countJob(_tasks.byId(prep), -1);
       _tasks.remove(prep);
       if (selectedTaskId == prep) selectedTaskId = job.id;
       if (const {'queued', 'running', 'paused', 'cancelling'}.contains(job.status)) {
@@ -6095,7 +6446,7 @@ class AppController extends ChangeNotifier {
     );
     if (bannerTaskId == job.id) {
       bannerMessage = transferBannerMessage(job);
-      bannerSeverity = job.status == 'failed'
+      bannerSeverity = const {'failed', 'error', 'unknown'}.contains(job.status)
           ? BannerSeverity.error
           : job.status == 'completed'
               ? BannerSeverity.success
@@ -6122,7 +6473,10 @@ class AppController extends ChangeNotifier {
     if (_uploadBatch?.consume(job) ?? false) return;
     if (_downloadBatch?.consume(job) ?? false) return;
     if (_busyActions.contains(job.direction)) {
-      bannerTaskId = job.id;
+      final active = _actionScopes[_busyTaskIds[job.direction]];
+      if (active != null && _bannerOwner == active.owner) {
+        bannerTaskId = job.id;
+      }
       if (const {'running', 'queued', 'paused'}.contains(job.status) &&
           _actionScopes[_busyTaskIds[job.direction]]?.isCancelled == true) {
         job = job.copyWith(
@@ -6155,7 +6509,12 @@ class AppController extends ChangeNotifier {
       return;
     }
     // A stopped transfer can still have committed files to show.
-    final relist = ActionScope(inheritParent: false);
+    // The relist survives cancellation, but cannot take the banner from
+    // another action that started after this upload.
+    final relist = ActionScope(
+        inheritParent: false,
+        bannerOwner: ActionScope.current?.owner ??
+            (bannerTaskId == job.id ? _bannerOwner : null));
     unawaited(relist
         .run(() => _relistObjectsAfterUpload(job, pending))
         .whenComplete(relist.dispose));
@@ -6178,13 +6537,12 @@ class AppController extends ChangeNotifier {
       includeSelectionContext: true,
       source: 'object-browser',
     );
-    final errors = _guardErrorSequence;
     await refreshObjects(prefix: pending.prefix, listAll: pending.listAll);
     if (_disposed ||
         !isSelectedBucket() ||
         currentPrefix != pending.prefix ||
         ActionScope.current?.listingCancelled == true ||
-        _guardErrorSequence != errors ||
+        ActionScope.current?.failure != null ||
         objectListingError != null) {
       return;
     }

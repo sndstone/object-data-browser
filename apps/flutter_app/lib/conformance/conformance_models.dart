@@ -3,6 +3,8 @@
 // Records hold bounded strings only: no bodies, no request URLs, no credentials
 // and no customer keys. Exports are built from these records alone.
 
+import 'dart:collection';
+
 enum ConformancePhase {
   setup('Setup', 'Bucket 1 creation and baseline state'),
   standard('Phase 1', 'Bucket 1, versioning not enabled'),
@@ -361,6 +363,50 @@ class ConformanceConfig {
 
 enum ConformanceRunStatus { running, completed, cancelled, failed }
 
+/// Preserve insertion order and first-match semantics. Appends update the
+/// index incrementally. Arbitrary edits rebuild it on the next lookup.
+class _IndexedChecks extends ListBase<ConformanceCheckResult> {
+  _IndexedChecks(List<ConformanceCheckResult>? initial, bool readOnly)
+      : _rows = readOnly
+            ? List.unmodifiable(initial ?? const [])
+            : List.of(initial ?? const []);
+  final List<ConformanceCheckResult> _rows;
+  Map<String, ConformanceCheckResult>? _index;
+
+  ConformanceCheckResult? find(String id) {
+    final index = _index ??= {for (final row in _rows.reversed) row.id: row};
+    return index[id];
+  }
+
+  @override
+  int get length => _rows.length;
+  @override
+  set length(int value) {
+    _rows.length = value;
+    _index = null;
+  }
+
+  @override
+  ConformanceCheckResult operator [](int index) => _rows[index];
+  @override
+  void operator []=(int index, ConformanceCheckResult value) {
+    _rows[index] = value;
+    _index = null;
+  }
+
+  @override
+  void add(ConformanceCheckResult value) {
+    _rows.add(value);
+    _index?.putIfAbsent(value.id, () => value);
+  }
+
+  @override
+  void addAll(Iterable<ConformanceCheckResult> values) {
+    _rows.addAll(values);
+    _index = null;
+  }
+}
+
 /// The suite's result for one engine.
 class ConformanceEngineRun {
   ConformanceEngineRun({
@@ -374,12 +420,13 @@ class ConformanceEngineRun {
     this.pathStyle = false,
     this.buckets = const {},
     List<ConformanceCheckResult>? checks,
+    bool readOnlyChecks = false,
     this.teardown,
     this.finishedAt,
     this.status = ConformanceRunStatus.running,
     this.gatePassed,
     this.note,
-  }) : checks = checks ?? <ConformanceCheckResult>[];
+  }) : _checks = _IndexedChecks(checks, readOnlyChecks);
 
   factory ConformanceEngineRun.fromJson(Map<String, Object?> json) =>
       ConformanceEngineRun(
@@ -426,7 +473,8 @@ class ConformanceEngineRun {
   String region;
   bool pathStyle;
   Map<String, String> buckets;
-  final List<ConformanceCheckResult> checks;
+  final _IndexedChecks _checks;
+  List<ConformanceCheckResult> get checks => _checks;
   ConformanceTeardownReport? teardown;
   ConformanceRunStatus status;
 
@@ -463,8 +511,7 @@ class ConformanceEngineRun {
     return latencies[index];
   }
 
-  ConformanceCheckResult? check(String id) =>
-      checks.where((check) => check.id == id).firstOrNull;
+  ConformanceCheckResult? check(String id) => _checks.find(id);
 
   Map<String, Object?> toJson() => {
         'engineId': engineId,

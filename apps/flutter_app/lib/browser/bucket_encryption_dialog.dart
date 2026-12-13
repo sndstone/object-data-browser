@@ -79,6 +79,8 @@ class _BucketEncryptionDialogState extends State<BucketEncryptionDialog> {
           : (_mode != _config.mode ||
               widget.kmsController.text.trim() != _config.kmsKeyId ||
               _bucketKey != _config.bucketKeyEnabled));
+  bool _serverSaved = false;
+  bool _sessionOnly = false;
   bool get _vaultChanged => !listEquals(_rules, _savedRules);
   void _checkTarget() {
     if (controller.selectedProfile?.id != _profileId ||
@@ -152,6 +154,8 @@ class _BucketEncryptionDialogState extends State<BucketEncryptionDialog> {
             await controller
                 .runFormAction(() => controller.saveBucketEncryption(json));
           }
+          if (!mounted) return;
+          setState(() => _serverSaved = true);
           _json = controller.adminState!.encryptionJson;
           _config = BucketEncryptionConfig.parse(_json);
           _mode = _config.mode;
@@ -169,6 +173,7 @@ class _BucketEncryptionDialogState extends State<BucketEncryptionDialog> {
           final persisted = await controller
               .saveVaultRules(current.copyWith(clientEncryptionRules: _rules));
           if (!persisted) {
+            if (mounted) setState(() => _sessionOnly = true);
             throw StateError(
                 'Vault rules are available for this session only: secure profile persistence failed. Save the profile again to recover.');
           }
@@ -298,7 +303,7 @@ class _BucketEncryptionDialogState extends State<BucketEncryptionDialog> {
                             encryptNames: _quickEncryptNames,
                           ),
                         ]),
-                child: const Text('Encrypt new uploads to this bucket'),
+                child: const Text('Add vault rule'),
               ),
             ]),
           ],
@@ -428,15 +433,34 @@ class _BucketEncryptionDialogState extends State<BucketEncryptionDialog> {
           Text('Vault encryption by this app (client-side)',
               style: theme.titleMedium),
           const SizedBox(height: 18),
-          SelectableText(switch (bucketRules.length) {
-            0 => 'Off for this bucket.',
-            1 when bucketRules.single.prefix.isEmpty =>
-              'New uploads to this bucket are encrypted with "${bucketRules.single.label}".',
-            1 =>
-              'New uploads under "${bucketRules.single.prefix}" are encrypted with "${bucketRules.single.label}".',
-            _ =>
-              '${bucketRules.length} vault rules cover parts of this bucket.',
-          }),
+          if (_serverSaved && !_serverChanged) ...[
+            const Text('Server settings saved.'),
+            const SizedBox(height: 8),
+          ],
+          if (_vaultChanged) ...[
+            Text(
+                _sessionOnly &&
+                        listEquals(
+                            controller.selectedProfile?.clientEncryptionRules,
+                            _rules)
+                    ? 'Session only'
+                    : 'Pending save',
+                style: theme.titleSmall
+                    ?.copyWith(color: Theme.of(context).colorScheme.primary)),
+            const SizedBox(height: 6),
+            Text(bucketRules.isEmpty
+                ? 'Save to remove vault protection for future uploads.'
+                : 'Save to apply these rules to future uploads. Existing objects will stay unchanged.'),
+          ] else
+            SelectableText(switch (bucketRules.length) {
+              0 => 'Off for this bucket.',
+              1 when bucketRules.single.prefix.isEmpty =>
+                'New uploads to this bucket are encrypted with "${bucketRules.single.label}".',
+              1 =>
+                'New uploads under "${bucketRules.single.prefix}" are encrypted with "${bucketRules.single.label}".',
+              _ =>
+                '${bucketRules.length} vault rules cover parts of this bucket.',
+            }),
           const SizedBox(height: 18),
           const SelectableText(
               'Back up the key file: nobody can recover the encrypted objects without the key.'),

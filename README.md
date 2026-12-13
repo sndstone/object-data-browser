@@ -1,6 +1,6 @@
 # Object Data Browser
 
-A Flutter app for browsing S3-compatible storage, AWS S3, and Azure Blob Storage. Runs on Windows, macOS, Linux, Android, and iOS, with Python, Go, Rust, and Java engines on desktop.
+Object Data Browser 2.4.1 browses S3-compatible storage, AWS S3, Azure Blob Storage and native Google Cloud Storage. The Flutter app runs on Windows, macOS, Linux, Android and iOS. Desktop users can select Python, Go, Rust AWS SDK, [Rust Raw HTTP](docs/rust-raw-engine.md) or Java.
 
 ![Object browser in dark mode, with buckets, object listing, and a JSON object's details](docs/screenshots/browser-dark.png)
 
@@ -13,7 +13,7 @@ A Flutter app for browsing S3-compatible storage, AWS S3, and Azure Blob Storage
 - Run storage benchmarks, export results to CSV, and inspect jobs and request logs.
 - Save endpoint profiles, choose startup defaults, and switch between light and dark themes.
 
-Support varies by provider and engine. On desktop, Azure data operations require Python or Go; advanced administration uses the bundled Python adapter. Live pause, resume, and cancel require Python or Java. See the [feature matrix](docs/FEATURE_MATRIX.md) for details.
+On desktop, Azure and native Google Cloud Storage data operations require Python or Go. Rust Raw HTTP supports S3 with access keys and an optional session token. Use an SDK engine for AWS credential providers. Pause, resume and cancel depend on the job and engine. Stopping queued files can leave a request in flight. See the [feature matrix](docs/FEATURE_MATRIX.md) for provider and transfer limits.
 
 ## Screenshots
 
@@ -40,7 +40,9 @@ Screenshots show the Windows layout with fictional data. Benchmark figures illus
 
 Get installers and checksums from [GitHub Releases](https://github.com/sndstone/object-data-browser/releases).
 
-The [2.3.5 macOS development prerelease](https://github.com/sndstone/object-data-browser/releases/tag/v2.3.5) includes the new Apple Silicon DMG with performance, S3 safety and adaptive-dialog improvements.
+### Earlier development builds
+
+These links cover older builds, including the [2.3.5 macOS development prerelease](https://github.com/sndstone/object-data-browser/releases/tag/v2.3.5). They predate the current source version.
 
 | Platform | Package |
 | --- | --- |

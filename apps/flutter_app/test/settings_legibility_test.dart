@@ -238,8 +238,16 @@ void main() {
                   'Bucket access and endpoint capabilities',
                   'Advanced transport'
                 ]) {
-                  await tester.ensureVisible(find.text(group));
-                  await tester.pump(const Duration(milliseconds: 350));
+                  final heading = find.text(group);
+                  // The editor can grow after its first scroll as the profile loads.
+                  for (var i = 0;
+                      i < 3 && heading.hitTestable().evaluate().isEmpty;
+                      i++) {
+                    await Scrollable.ensureVisible(tester.element(heading),
+                        alignment: .5);
+                    await tester.pump(const Duration(milliseconds: 350));
+                  }
+                  expect(heading.hitTestable(), findsOneWidget);
                   await tester.tap(find.text(group));
                   await tester.pump(const Duration(milliseconds: 350));
                 }

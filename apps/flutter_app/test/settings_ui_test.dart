@@ -100,7 +100,13 @@ void main() {
       expect(tile.tilePadding, EdgeInsets.zero);
       expect(tile.expandedCrossAxisAlignment, CrossAxisAlignment.stretch);
       expect(tile.expansionAnimationStyle!.duration, Duration.zero);
-      await tester.ensureVisible(find.text(title));
+      final heading = find.text(title);
+      // The editor can grow after its first scroll as the profile loads.
+      for (var i = 0; i < 3 && heading.hitTestable().evaluate().isEmpty; i++) {
+        await Scrollable.ensureVisible(tester.element(heading), alignment: .5);
+        await tester.pump(const Duration(milliseconds: 350));
+      }
+      expect(heading.hitTestable(), findsOneWidget);
       await tester.tap(find.text(title));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull, reason: title);

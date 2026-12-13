@@ -387,7 +387,7 @@ void main() {
       await store.generateAgeIdentity('Bucket vault');
     });
     await open(tester, 1280);
-    await _tap(tester, 'Encrypt new uploads to this bucket');
+    await _tap(tester, 'Add vault rule');
     await _tap(tester, 'Add vault rule');
     await _wait(tester, () => find.text('Save rule').evaluate().isNotEmpty);
     final keySelect = find.byWidgetPredicate((w) =>
@@ -544,7 +544,7 @@ void main() {
       await store.generateAgeIdentity('Bucket vault');
     });
     await open(tester, 1280);
-    await _tap(tester, 'Add vault rule');
+    await _tap(tester, 'Add rule for a prefix');
     await _wait(tester, () => find.text('Save rule').evaluate().isNotEmpty);
     await tester.enterText(
         find.widgetWithText(TextField, 'Prefix (optional)'), 'private/');
@@ -577,7 +577,9 @@ void main() {
     });
     await open(tester, 1280);
     expect(find.text('Off for this bucket.'), findsOneWidget);
-    await _tap(tester, 'Encrypt new uploads to this bucket');
+    await _tap(tester, 'Add vault rule');
+    expect(find.text('Pending save'), findsOneWidget);
+    expect(find.textContaining('are encrypted with'), findsNothing);
     // Staged only: nothing is written until the dialog is saved.
     expect(controller.selectedProfile!.clientEncryptionRules, isEmpty);
     expect(find.byKey(const ValueKey('bucket-vault-enable')), findsNothing);
@@ -625,7 +627,7 @@ void main() {
       await tester.pump();
       expect(find.byKey(const ValueKey('bucket-vault-encrypt-names')),
           strict ? findsNothing : findsOneWidget);
-      await _tap(tester, 'Encrypt new uploads to this bucket');
+      await _tap(tester, 'Add vault rule');
       expect(controller.selectedProfile!.clientEncryptionRules, isEmpty);
       await _tap(tester, 'Save');
       final rule = controller.selectedProfile!.clientEncryptionRules.single;
@@ -680,7 +682,7 @@ void main() {
       (tester) async {
     await tester.runAsync(() => store.create('test-passphrase'));
     await open(tester, 1280);
-    await _tap(tester, 'Add vault rule');
+    await _tap(tester, 'Add rule for a prefix');
     await _tap(tester, 'Generate vault key…');
     expect(find.text('Generate vault key'), findsOneWidget);
     await _wait(tester, () {

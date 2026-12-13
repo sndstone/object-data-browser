@@ -37,6 +37,7 @@ class _ConformanceViewState extends State<ConformanceView> {
   ConformancePhase? _matrixPhase;
   String? _engine;
   Timer? _elapsedTimer;
+  final _elapsedTick = ValueNotifier<int>(0);
   late final TextEditingController _baseName;
   late final TextEditingController _kmsKey;
   late final TextEditingController _listLimits;
@@ -71,7 +72,7 @@ class _ConformanceViewState extends State<ConformanceView> {
   void _syncElapsedTimer() {
     if (conformance.running) {
       _elapsedTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
-        if (mounted && conformance.running) setState(() {});
+        if (mounted && conformance.running) _elapsedTick.value++;
       });
     } else {
       _elapsedTimer?.cancel();
@@ -83,6 +84,7 @@ class _ConformanceViewState extends State<ConformanceView> {
   void dispose() {
     conformance.removeListener(_syncElapsedTimer);
     _elapsedTimer?.cancel();
+    _elapsedTick.dispose();
     _baseName.dispose();
     _kmsKey.dispose();
     _listLimits.dispose();
@@ -170,7 +172,6 @@ class _ConformanceViewState extends State<ConformanceView> {
         ((report?.engines.length ?? 0) + 1).clamp(1, engineCount == 0 ? 1 : engineCount);
     final overall = conformance.overallProgress;
     final percent = overall == null ? null : (overall * 100).round();
-    final elapsed = report == null ? '0s' : _elapsed(report.startedAt);
     return Card(
       key: const ValueKey('conformance-live-banner'),
       color: theme.colorScheme.primaryContainer.withValues(alpha: 0.28),
@@ -206,11 +207,14 @@ class _ConformanceViewState extends State<ConformanceView> {
                     '${progress?.currentCheck == null ? '' : ' · ${progress!.currentCheck}'}',
                     style: theme.textTheme.bodySmall,
                   ),
-                  Text(
-                    '${live.length} checks'
-                    '${percent == null ? '' : ' · $percent%'}'
-                    ' · $elapsed',
-                    style: theme.textTheme.bodySmall,
+                  ValueListenableBuilder<int>(
+                    valueListenable: _elapsedTick,
+                    builder: (context, _, __) => Text(
+                      '${live.length} checks'
+                      '${percent == null ? '' : ' · $percent%'}'
+                      ' · ${report == null ? '0s' : _elapsed(report.startedAt)}',
+                      style: theme.textTheme.bodySmall,
+                    ),
                   ),
                 ],
               ),
@@ -601,10 +605,13 @@ class _ConformanceViewState extends State<ConformanceView> {
           ]),
         ],
       ] else ...[
-        Text(
-          'Engine ${conformance.liveEngine ?? ''} ($engineIndex of $engineCount)'
-          '${conformance.liveEngineStartedAt == null ? '' : ' · ${_elapsed(conformance.liveEngineStartedAt!)}'}',
-          style: theme.textTheme.bodyMedium,
+        ValueListenableBuilder<int>(
+          valueListenable: _elapsedTick,
+          builder: (context, _, __) => Text(
+            'Engine ${conformance.liveEngine ?? ''} ($engineIndex of $engineCount)'
+            '${conformance.liveEngineStartedAt == null ? '' : ' · ${_elapsed(conformance.liveEngineStartedAt!)}'}',
+            style: theme.textTheme.bodyMedium,
+          ),
         ),
         const SizedBox(height: 4),
         Text(
@@ -987,30 +994,31 @@ class _ConformanceViewState extends State<ConformanceView> {
               children: [
                 FilledButton.tonalIcon(
                   key: const ValueKey('conformance-export-matrix-csv'),
-                  onPressed: () =>
-                      _exportMatrix(context, report, csv: true, onlyDifferences: onlyDiffs),
+                  onPressed: () => _exportMatrix(context, report,
+                      csv: true, onlyDifferences: onlyDiffs, visibleIds: rows),
                   icon: const Icon(Icons.table_view_outlined, size: 18),
-                  label: const Text('Export CSV'),
+                  label: const Text('Export visible rows as CSV'),
                 ),
                 OutlinedButton.icon(
                   key: const ValueKey('conformance-export-matrix-md'),
-                  onPressed: () =>
-                      _exportMatrix(context, report, csv: false, onlyDifferences: onlyDiffs),
+                  onPressed: () => _exportMatrix(context, report,
+                      csv: false, onlyDifferences: onlyDiffs, visibleIds: rows),
                   icon: const Icon(Icons.description_outlined, size: 18),
-                  label: const Text('Export Markdown'),
+                  label: const Text('Export visible rows as Markdown'),
                 ),
                 OutlinedButton.icon(
                   key: const ValueKey('conformance-export-matrix-json'),
-                  onPressed: () => _exportReport(context, report, markdown: false),
+                  onPressed: () =>
+                      _exportReport(context, report, markdown: false),
                   icon: const Icon(Icons.data_object, size: 18),
-                  label: const Text('Export JSON'),
+                  label: const Text('Export full report (JSON)'),
                 ),
                 TextButton.icon(
                   key: const ValueKey('conformance-copy-matrix-md'),
                   onPressed: () async {
                     await Clipboard.setData(ClipboardData(
                       text: ConformanceExport.matrixMarkdown(report,
-                          onlyDifferences: onlyDiffs),
+                          onlyDifferences: onlyDiffs, visibleIds: rows),
                     ));
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -1020,7 +1028,7 @@ class _ConformanceViewState extends State<ConformanceView> {
                     }
                   },
                   icon: const Icon(Icons.copy, size: 18),
-                  label: const Text('Copy Matrix'),
+                  label: const Text('Copy visible rows'),
                 ),
               ],
             ),
@@ -1298,6 +1306,7 @@ class _ConformanceViewState extends State<ConformanceView> {
     ConformanceReport report, {
     required bool csv,
     required bool onlyDifferences,
+    required List<String> visibleIds,
   }) async {
     final name = 's3-compatibility-matrix-${report.id}.${csv ? 'csv' : 'md'}';
     final path = await FilePicker.platform
@@ -1306,9 +1315,10 @@ class _ConformanceViewState extends State<ConformanceView> {
     String message;
     try {
       await File(path).writeAsString(csv
-          ? ConformanceExport.matrixCsv(report, onlyDifferences: onlyDifferences)
+          ? ConformanceExport.matrixCsv(report,
+              onlyDifferences: onlyDifferences, visibleIds: visibleIds)
           : ConformanceExport.matrixMarkdown(report,
-              onlyDifferences: onlyDifferences));
+              onlyDifferences: onlyDifferences, visibleIds: visibleIds));
       message = 'Compatibility matrix saved to $path';
     } on FileSystemException catch (error) {
       message =

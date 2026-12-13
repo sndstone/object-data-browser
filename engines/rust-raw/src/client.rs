@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tower_service::Service;
 
@@ -749,7 +749,34 @@ pub fn is_transient(error: &SidecarError) -> bool {
 
 type UploadActivity = Arc<dyn Fn() + Send + Sync>;
 
+/// Digests belong to this immutable byte buffer, never to an object key.
+/// Each request still signs its own method, target, headers and timestamp.
+pub struct MemoryPayload {
+    bytes: Bytes,
+    sha256: String,
+    md5: String,
+}
+
+impl MemoryPayload {
+    pub fn new(bytes: Bytes) -> Self {
+        Self {
+            sha256: hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes)),
+            md5: crate::operations::content_md5(&bytes),
+            bytes,
+        }
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+}
+
 pub enum Payload {
+    Cached(Arc<MemoryPayload>),
     Empty,
     Bytes(Bytes),
     File {
@@ -782,6 +809,11 @@ impl Payload {
     async fn prepare(self) -> Result<Prepared, SidecarError> {
         let (len, sha256, md5) = match &self {
             Self::Empty => (0, EMPTY_SHA256.to_owned(), None),
+            Self::Cached(body) => (
+                body.bytes.len() as u64,
+                body.sha256.clone(),
+                Some(body.md5.clone()),
+            ),
             Self::Bytes(bytes) => (
                 bytes.len() as u64,
                 hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes)),
@@ -797,23 +829,46 @@ impl Payload {
                 if let Some(snapshot) = snapshot {
                     snapshot.check(path)?;
                 }
-                let mut file = open_slice(path, *offset).await?;
-                let mut remaining = *len;
-                let mut buffer = vec![0; (*len).min(IO_CHUNK as u64) as usize];
-                let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
-                let mut md5 = Md5::new();
-                while remaining > 0 {
-                    let count = remaining.min(buffer.len() as u64) as usize;
-                    file.read_exact(&mut buffer[..count])
-                        .await
-                        .map_err(source_error)?;
-                    sha.update(&buffer[..count]);
-                    md5.update(&buffer[..count]);
-                    remaining -= count as u64;
-                    if let Some(activity) = activity {
-                        activity();
-                    }
-                }
+                // Hash directly from a blocking file handle. Tokio file reads
+                // otherwise schedule and copy every chunk through a second buffer.
+                let path_for_hash = path.clone();
+                let (offset, length, activity) = (*offset, *len, activity.clone());
+                let (complete, digest) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    use std::io::{Read, Seek};
+                    let calculate = || -> Result<_, SidecarError> {
+                        let mut file = std::fs::File::open(path_for_hash).map_err(source_error)?;
+                        if offset != 0 {
+                            file.seek(io::SeekFrom::Start(offset))
+                                .map_err(source_error)?;
+                        }
+                        let mut remaining = length;
+                        let mut buffer = vec![0; length.min(IO_CHUNK as u64) as usize];
+                        let mut sha = ring::digest::Context::new(&ring::digest::SHA256);
+                        let mut md5 = Md5::new();
+                        while remaining > 0 {
+                            // Dropping the request also cancels a long preflight.
+                            if complete.is_closed() {
+                                return Err(source_error(io::ErrorKind::Interrupted.into()));
+                            }
+                            let count = remaining.min(buffer.len() as u64) as usize;
+                            file.read_exact(&mut buffer[..count])
+                                .map_err(source_error)?;
+                            sha.update(&buffer[..count]);
+                            md5.update(&buffer[..count]);
+                            remaining -= count as u64;
+                            if let Some(activity) = &activity {
+                                activity();
+                            }
+                        }
+                        Ok((sha, md5))
+                    };
+                    let result = calculate();
+                    let _ = complete.send(result);
+                });
+                let (sha, md5) = digest
+                    .await
+                    .map_err(|_| source_error(io::ErrorKind::Interrupted.into()))??;
                 if let Some(snapshot) = snapshot {
                     snapshot.check(path)?;
                 }
@@ -847,6 +902,7 @@ impl Prepared {
     ) -> Result<(RequestBody, Option<Arc<AtomicBool>>), SidecarError> {
         let bytes = match &self.input {
             Payload::Empty => Bytes::new(),
+            Payload::Cached(body) => body.bytes.clone(),
             Payload::Bytes(bytes) => bytes.clone(),
             Payload::File {
                 path,
@@ -966,7 +1022,13 @@ impl Body for FileBody {
         if let Some(activity) = &this.on_activity {
             activity();
         }
-        Poll::Ready(Some(Ok(Frame::data(Bytes::copy_from_slice(bytes)))))
+        // Give Hyper ownership of the just-verified chunk. Do not copy it
+        // into a second allocation or retain a whole multipart part.
+        let received = bytes.len();
+        let next = this.remaining.min(IO_CHUNK as u64) as usize;
+        let mut frame = std::mem::replace(&mut this.chunk, vec![0; next]);
+        frame.truncate(received);
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from(frame)))))
     }
 
     fn is_end_stream(&self) -> bool {

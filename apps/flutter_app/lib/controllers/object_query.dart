@@ -17,6 +17,7 @@ class ObjectQuery {
   Future<SendPort>? _starting;
   final Map<int, Completer<Object>> _pending = {};
   bool loading = false;
+  bool resolved = false;
   int _generation = 0, _workerEpoch = 0;
   bool _disposed = false;
 
@@ -34,12 +35,14 @@ class ObjectQuery {
       _visibleInput = visibleKeys;
     }
     if (mode != BrowserFilterMode.regex && objects.length < 5000) {
+      resolved = true;
       loading = false;
       return _result = _queryIndices(_deriveObjects(objects, visibleKeys), mode,
               value, sort, descending)
           .map((index) => objects[index])
           .toList();
     }
+    resolved = false;
     loading = true;
     scheduleMicrotask(() async {
       if (_disposed || generation != _generation) return;
@@ -58,6 +61,7 @@ class ObjectQuery {
             .cast<int>()
             .map((index) => objects[index])
             .toList();
+        resolved = true;
         loading = false;
         onChanged(null);
       } catch (_) {
@@ -119,6 +123,7 @@ class ObjectQuery {
   }
 
   void invalidate() {
+    resolved = false;
     loading = false;
     _generation++;
     _signature = null;

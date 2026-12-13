@@ -1,6 +1,16 @@
 import '../models/domain_models.dart';
 import '../widgets/transfer_status/transfer_status_spec.dart';
 
+bool isTerminalTransfer(TransferJob? job) => const {
+      'completed',
+      'failed',
+      'error',
+      'unknown',
+      'cancelled',
+      'canceled',
+      'stopped'
+    }.contains(job?.status);
+
 /// Control acknowledgements may omit counters; preserve the transfer snapshot.
 TransferJob mergeTransferControl(TransferJob? previous, TransferJob response) {
   if (previous == null) return response;

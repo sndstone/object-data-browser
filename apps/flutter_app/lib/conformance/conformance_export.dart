@@ -99,6 +99,7 @@ abstract final class ConformanceExport {
   static String matrixCsv(
     ConformanceReport report, {
     bool onlyDifferences = false,
+    List<String>? visibleIds,
   }) {
     final out = StringBuffer();
     final header = <String>[
@@ -117,9 +118,10 @@ abstract final class ConformanceExport {
     ];
     out.writeln(header.map(_csvCell).join(','));
     final diffSet = report.discrepancies().toSet();
-    final ids = onlyDifferences
-        ? report.checkIds().where(diffSet.contains).toList()
-        : report.checkIds();
+    final ids = (visibleIds ?? report.checkIds())
+        .where((id) => !onlyDifferences || diffSet.contains(id))
+        .toList();
+    diffSet.retainAll(ids);
     for (final id in ids) {
       final sample = report.sampleCheck(id)!;
       final row = <String>[
@@ -152,6 +154,7 @@ abstract final class ConformanceExport {
   static String matrixMarkdown(
     ConformanceReport report, {
     bool onlyDifferences = false,
+    List<String>? visibleIds,
   }) {
     final out = StringBuffer()
       ..writeln('# S3 API compatibility matrix')
@@ -193,9 +196,10 @@ abstract final class ConformanceExport {
     }
 
     final diffSet = report.discrepancies().toSet();
-    final ids = onlyDifferences
-        ? report.checkIds().where(diffSet.contains).toList()
-        : report.checkIds();
+    final ids = (visibleIds ?? report.checkIds())
+        .where((id) => !onlyDifferences || diffSet.contains(id))
+        .toList();
+    diffSet.retainAll(ids);
     out
       ..writeln()
       ..writeln(onlyDifferences
@@ -203,9 +207,11 @@ abstract final class ConformanceExport {
           : '## Compatibility matrix (${ids.length} checks)')
       ..writeln();
     if (ids.isEmpty) {
-      out.writeln(onlyDifferences
-          ? 'All engines produced the same status for every check.'
-          : 'No checks recorded.');
+      out.writeln(visibleIds != null
+          ? 'No checks match the filters.'
+          : onlyDifferences
+              ? 'All engines produced the same status for every check.'
+              : 'No checks recorded.');
     } else {
       out
         ..writeln(
@@ -229,13 +235,15 @@ abstract final class ConformanceExport {
             '| `$id` | ${sample.phase.label} | ${sample.severity.name} | ${cells.join(' | ')} |');
       }
     }
-    if (!onlyDifferences && report.engines.length > 1) {
+    if (!onlyDifferences && report.engines.length > 1 && ids.isNotEmpty) {
       out
         ..writeln()
         ..writeln('## Cross-engine discrepancies')
         ..writeln();
       if (diffSet.isEmpty) {
-        out.writeln('All engines produced the same status for every check.');
+        out.writeln(visibleIds == null
+            ? 'All engines produced the same status for every check.'
+            : 'No differences among the selected checks.');
       } else {
         out.writeln(
             '${diffSet.length} check(s) differed across engines: ${diffSet.map((id) => '`$id`').join(', ')}.');

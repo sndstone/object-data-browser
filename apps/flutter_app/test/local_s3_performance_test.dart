@@ -43,6 +43,7 @@ class _Configuration {
                 .toList(),
         repetitions = _number('LOCAL_S3_REPETITIONS', 3, 1, 20),
         transferMiB = _number('LOCAL_S3_TRANSFER_MIB', 256, 1, 4096),
+        putKiB = _number('LOCAL_S3_PUT_KIB', 64, 1, 8192),
         operations = _number('LOCAL_S3_OPERATIONS', 1024, 32, 100000),
         benchmarkConcurrency = _numbers('LOCAL_S3_BENCH_CONCURRENCY', '1,4,8'),
         transferConcurrency = _numbers('LOCAL_S3_TRANSFER_CONCURRENCY', '1,4'),
@@ -61,8 +62,9 @@ class _Configuration {
             !uri.hasFragment,
         'The performance endpoint must be an explicit loopback URL without credentials or query parameters.');
     _require(engines.isNotEmpty, 'Select at least one desktop engine.');
-    _require(engines.every({'python', 'go', 'rust', 'java'}.contains),
-        'Only the four desktop engine IDs are accepted.');
+    _require(
+        engines.every({'python', 'go', 'rust', 'rust-raw', 'java'}.contains),
+        'Only desktop engine IDs are accepted.');
     _require(File('$engineRoot/manifest.json').existsSync(),
         'LOCAL_S3_ENGINE_ROOT must contain the real desktop engine manifest.');
   }
@@ -70,7 +72,14 @@ class _Configuration {
   final String endpoint, accessKey, secretKey, bucket, engineRoot;
   final Directory output;
   final List<String> engines;
-  final int repetitions, transferMiB, operations, listingSeedCount, pollMs;
+  final int repetitions,
+      transferMiB,
+      operations,
+      listingSeedCount,
+      pollMs,
+      putKiB;
+  int get putBytes => putKiB * 1024;
+  String get putCase => 'put_${putKiB}k';
   final List<int> benchmarkConcurrency, transferConcurrency;
   final Duration timeout;
 
@@ -163,6 +172,7 @@ class _LocalS3Performance {
         'requestedEngines': config.engines,
         'repetitions': config.repetitions,
         'operations': config.operations,
+        'putKiB': config.putKiB,
         'transferMiB': config.transferMiB,
         'benchmarkConcurrency': config.benchmarkConcurrency,
         'transferConcurrency': config.transferConcurrency,
@@ -261,14 +271,14 @@ class _LocalS3Performance {
               await _row({
                 'recordType': 'measurement',
                 'engine': engine,
-                'case': 'put_64k',
+                'case': config.putCase,
                 'repetition': repetition,
                 'concurrency': concurrency,
                 'status': 'unsupported',
               });
               continue;
             }
-            await _attempt(engine, 'put_64k', repetition, concurrency,
+            await _attempt(engine, config.putCase, repetition, concurrency,
                 () => _benchmark(engine, repetition, concurrency));
           }
           for (final concurrency in config.transferConcurrency) {
@@ -442,7 +452,7 @@ class _LocalS3Performance {
       prefix: '$runId/benchmark/$engine/r$repetition/c$concurrency/',
       workloadType: 'write-only',
       deleteMode: 'single',
-      objectSizes: const [64 * 1024],
+      objectSizes: [config.putBytes],
       concurrentThreads: concurrency,
       testMode: 'operation-count',
       operationCount: config.operations,
@@ -466,7 +476,7 @@ class _LocalS3Performance {
     BenchmarkRun? active;
     var polls = 0;
     try {
-      await _measure(engine, 'put_64k', repetition, concurrency, () async {
+      await _measure(engine, config.putCase, repetition, concurrency, () async {
         var run = await currentService.startBenchmark(
             config: benchmark, profile: profile);
         active = run;
@@ -499,10 +509,10 @@ class _LocalS3Performance {
       }, (run) {
         final summary = run.resultSummary!;
         return {
-          'bytes': summary.totalOperations * 64 * 1024,
+          'bytes': summary.totalOperations * config.putBytes,
           'operations': summary.totalOperations,
           'processedCount': run.processedCount,
-          'objectBytes': 64 * 1024,
+          'objectBytes': config.putBytes,
           'pollCount': polls,
           'pollIntervalMs': config.pollMs,
           'engineActiveElapsedSeconds': run.activeElapsedSeconds,
@@ -534,8 +544,8 @@ class _LocalS3Performance {
               'Benchmark verification returned a key outside its prefix.');
           _require(keys.add(item.key),
               'Benchmark verification repeated an object key.');
-          _require(item.size == 64 * 1024,
-              'A committed benchmark object is not exactly 64 KiB.');
+          _require(item.size == config.putBytes,
+              'A committed benchmark object is not exactly ${config.putKiB} KiB.');
           observedBytes += item.size;
         }
         cursor = page.cursor;
@@ -550,7 +560,7 @@ class _LocalS3Performance {
       await _row({
         'recordType': 'verification',
         'engine': engine,
-        'case': 'put_64k',
+        'case': config.putCase,
         'repetition': repetition,
         'concurrency': concurrency,
         'status': 'completed',

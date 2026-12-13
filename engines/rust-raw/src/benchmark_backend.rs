@@ -6,7 +6,7 @@ use http::{HeaderMap, Method};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(super) use crate::client::Client;
+pub(super) use crate::client::{Client, MemoryPayload};
 pub(super) const RUNTIME_NAME: &str = "object-data-browser-rust-raw-engine";
 pub(super) const POOL_LIMIT_SUPPORTED: bool = true;
 
@@ -25,13 +25,8 @@ pub(super) async fn put(
     payload: &Payload,
     size: usize,
 ) -> Result<(), SidecarError> {
-    let mut headers = HeaderMap::new();
     let payload = match payload {
-        Payload::Memory(bytes) => {
-            // Object Lock requires an upload checksum. The client adds one for files.
-            operations::set_header(&mut headers, "content-md5", &operations::content_md5(bytes))?;
-            HttpPayload::Bytes(bytes.clone())
-        }
+        Payload::Memory(bytes) => HttpPayload::Cached(bytes.clone()),
         Payload::File(path) => HttpPayload::file(path.clone(), 0, size as u64, None),
     };
     client
@@ -40,7 +35,7 @@ pub(super) async fn put(
             Some(bucket),
             Some(key),
             &[],
-            headers,
+            HeaderMap::new(),
             payload,
             Retry::Rejected,
         )

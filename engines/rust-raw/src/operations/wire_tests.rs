@@ -118,18 +118,32 @@ async fn in_memory_benchmark_put_sends_content_md5() {
     let client = Client::new(&profile(&endpoint, "s3Compatible")).unwrap();
     let body = Bytes::from_static(b"hello world");
     let size = body.len();
-    crate::benchmark_backend::put(
-        &client,
-        "bucket",
-        "benchmark/object",
-        &crate::benchmark_runtime::Payload::Memory(body),
-        size,
-    )
-    .await
-    .unwrap();
+    let cached = crate::benchmark_runtime::Payload::Memory(Arc::new(
+        crate::benchmark_backend::MemoryPayload::new(body),
+    ));
+    for key in ["benchmark/object", "benchmark/other"] {
+        crate::benchmark_backend::put(&client, "bucket", key, &cached, size)
+            .await
+            .unwrap();
+    }
 
     let requests = seen.lock().unwrap();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request.body, b"hello world");
+        assert_eq!(
+            request.header("x-amz-content-sha256"),
+            Some("b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9")
+        );
+        assert!(request
+            .header("authorization")
+            .unwrap()
+            .contains("content-md5"));
+    }
+    assert_ne!(
+        requests[0].header("authorization"),
+        requests[1].header("authorization")
+    );
     assert_eq!(requests[0].method, "PUT");
     assert_eq!(requests[0].target, "/bucket/benchmark/object");
     assert_eq!(requests[0].body, b"hello world");

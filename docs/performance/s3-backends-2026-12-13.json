@@ -1,0 +1,670 @@
+{
+  "date": "2026-12-13",
+  "baseline": "Performance",
+  "candidate": "Optimized",
+  "host": "Apple M5 Pro, macOS 27.0 arm64",
+  "server": "MinIO 9e49d5e7a648 on HTTP loopback",
+  "serverSha256": "51408c990513cc45ba404b16488063441a8188853f1a701fc7ea1b91ddc6f46f",
+  "pollMs": 25,
+  "cacheMiB": 64,
+  "checksum": "sha256",
+  "randomData": false,
+  "reducedLogging": true,
+  "benchmarkUnit": "wall-clock operations/s",
+  "engines": {
+    "rust-raw": {
+      "path": "rust-raw/s3-browser-rust-raw-engine",
+      "beforeSha256": "32e5d5916bc423e0f7c04fd0a849e352580bccdf02f80ee6bfd404bb2f310ee9",
+      "afterSha256": "11e5b933121a4b9f8e6f7ff6c8e303a0f30e00a1b3dca009c758631a9e8cc04c"
+    },
+    "rust": {
+      "path": "rust/s3-browser-rust-engine",
+      "beforeSha256": "f281cfeb1f5158bfec141013c39f7816c756fa6fd7da2b9e4d222ef20492e3e2",
+      "afterSha256": "855649c7062a20bb022fa3727d2a4eb792ff4bb2eb19968bfe23e07451ff849c"
+    },
+    "go": {
+      "path": "go/s3-browser-go-engine",
+      "beforeSha256": "74238c3cce95b86735b163787b2a3a07600c6e22b1e232129e9c188ae21ea262",
+      "afterSha256": "eeb609b7385a44e2ab3a28a54f50084f84c8f75e7ef5444798a5d647fa0ae111"
+    },
+    "java": {
+      "path": "java/lib/s3-browser-java-engine.jar",
+      "beforeSha256": "cd1fd03df56b8de1f9de4699e1b7568125655cdcc3d6c24a571de273faee6272",
+      "afterSha256": "7efcf7d9b0a172199e22e485b3b1396fedb64927377b351bca21ce5f9fe39725"
+    },
+    "python": {
+      "path": "python/engine/main.py",
+      "beforeSha256": "0d12174f784ca9eda42e5037da264d25ee0d420bc3ed04428b8089e4fc533f8e",
+      "afterSha256": "a7333d3ba90e233ae3a39595d3670a40fe3f95ff067ed823825615fad915c094"
+    }
+  },
+  "cases": [
+    {
+      "engine": "rust-raw",
+      "mode": "write-only",
+      "workers": 8,
+      "objectKiB": 64,
+      "operations": 3072,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        4242.15,
+        3854.62,
+        3916.34
+      ],
+      "after": [
+        4696.36,
+        4298.24,
+        4185.98
+      ],
+      "medianBefore": 3916.34,
+      "medianAfter": 4298.24,
+      "gainPercent": 9.8
+    },
+    {
+      "engine": "rust-raw",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 1024,
+      "operations": 768,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        1922.83,
+        1695.11,
+        1931.36
+      ],
+      "after": [
+        2433.73,
+        1748.46,
+        2291.09
+      ],
+      "medianBefore": 1922.83,
+      "medianAfter": 2291.09,
+      "gainPercent": 19.2
+    },
+    {
+      "engine": "rust-raw",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 8192,
+      "operations": 96,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        139.82,
+        128.93,
+        110.81
+      ],
+      "after": [
+        245.12,
+        265.61,
+        320.06
+      ],
+      "medianBefore": 128.93,
+      "medianAfter": 265.61,
+      "gainPercent": 106.0
+    },
+    {
+      "engine": "rust-raw",
+      "mode": "read-heavy",
+      "workers": 8,
+      "objectKiB": 1024,
+      "operations": 512,
+      "checksPassed": [
+        325,
+        325,
+        325,
+        325,
+        325,
+        325
+      ],
+      "before": [
+        847.11,
+        771.89,
+        824.93
+      ],
+      "after": [
+        1700.76,
+        1521.83,
+        1741.12
+      ],
+      "medianBefore": 824.93,
+      "medianAfter": 1700.76,
+      "gainPercent": 106.2
+    },
+    {
+      "engine": "rust",
+      "mode": "write-only",
+      "workers": 8,
+      "objectKiB": 64,
+      "operations": 3072,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        3572.82,
+        3251.12,
+        3236.22
+      ],
+      "after": [
+        3441.4,
+        3855.68,
+        3554.16
+      ],
+      "medianBefore": 3251.12,
+      "medianAfter": 3554.16,
+      "gainPercent": 9.3
+    },
+    {
+      "engine": "rust",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 1024,
+      "operations": 768,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        1622.13,
+        1304.46,
+        1665.18
+      ],
+      "after": [
+        2388.26,
+        2039.27,
+        1801.35
+      ],
+      "medianBefore": 1622.13,
+      "medianAfter": 2039.27,
+      "gainPercent": 25.7
+    },
+    {
+      "engine": "rust",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 8192,
+      "operations": 96,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        159.51,
+        168.2,
+        151.37
+      ],
+      "after": [
+        545.88,
+        225.23,
+        486.88
+      ],
+      "medianBefore": 159.51,
+      "medianAfter": 486.88,
+      "gainPercent": 205.2
+    },
+    {
+      "engine": "rust",
+      "mode": "read-heavy",
+      "workers": 8,
+      "objectKiB": 1024,
+      "operations": 512,
+      "checksPassed": [
+        325,
+        325,
+        325,
+        325,
+        325,
+        325
+      ],
+      "before": [
+        806.53,
+        755.98,
+        783.74
+      ],
+      "after": [
+        1661.38,
+        1618.18,
+        1642.0
+      ],
+      "medianBefore": 783.74,
+      "medianAfter": 1642.0,
+      "gainPercent": 109.5
+    },
+    {
+      "engine": "go",
+      "mode": "write-only",
+      "workers": 8,
+      "objectKiB": 64,
+      "operations": 3072,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        1733.8,
+        1634.29,
+        1659.86
+      ],
+      "after": [
+        4547.63,
+        4244.77,
+        3793.26
+      ],
+      "medianBefore": 1659.86,
+      "medianAfter": 4244.77,
+      "gainPercent": 155.7
+    },
+    {
+      "engine": "go",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 1024,
+      "operations": 768,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        1485.17,
+        1346.93,
+        1337.58
+      ],
+      "after": [
+        1702.74,
+        1569.25,
+        1247.09
+      ],
+      "medianBefore": 1346.93,
+      "medianAfter": 1569.25,
+      "gainPercent": 16.5
+    },
+    {
+      "engine": "go",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 8192,
+      "operations": 96,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        192.68,
+        275.54,
+        215.33
+      ],
+      "after": [
+        373.12,
+        240.57,
+        404.06
+      ],
+      "medianBefore": 215.33,
+      "medianAfter": 373.12,
+      "gainPercent": 73.3
+    },
+    {
+      "engine": "go",
+      "mode": "read-heavy",
+      "workers": 8,
+      "objectKiB": 1024,
+      "operations": 512,
+      "checksPassed": [
+        325,
+        325,
+        325,
+        325,
+        325,
+        325
+      ],
+      "before": [
+        1497.94,
+        1510.12,
+        1441.41
+      ],
+      "after": [
+        2575.2,
+        2577.76,
+        2173.65
+      ],
+      "medianBefore": 1497.94,
+      "medianAfter": 2575.2,
+      "gainPercent": 71.9
+    },
+    {
+      "engine": "java",
+      "mode": "write-only",
+      "workers": 8,
+      "objectKiB": 64,
+      "operations": 3072,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        1469.66,
+        2069.63,
+        2191.29
+      ],
+      "after": [
+        2518.09,
+        3658.6,
+        4346.21
+      ],
+      "medianBefore": 2069.63,
+      "medianAfter": 3658.6,
+      "gainPercent": 76.8
+    },
+    {
+      "engine": "java",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 1024,
+      "operations": 768,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        667.24,
+        717.66,
+        1241.98
+      ],
+      "after": [
+        1619.35,
+        1998.97,
+        1631.48
+      ],
+      "medianBefore": 717.66,
+      "medianAfter": 1631.48,
+      "gainPercent": 127.3
+    },
+    {
+      "engine": "java",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 8192,
+      "operations": 96,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        132.44,
+        75.23,
+        113.43
+      ],
+      "after": [
+        200.88,
+        344.96,
+        364.27
+      ],
+      "medianBefore": 113.43,
+      "medianAfter": 344.96,
+      "gainPercent": 204.1
+    },
+    {
+      "engine": "java",
+      "mode": "read-heavy",
+      "workers": 8,
+      "objectKiB": 1024,
+      "operations": 512,
+      "checksPassed": [
+        325,
+        325,
+        325,
+        325,
+        325,
+        325
+      ],
+      "before": [
+        755.3,
+        693.82,
+        997.14
+      ],
+      "after": [
+        1398.95,
+        1647.5,
+        1902.73
+      ],
+      "medianBefore": 755.3,
+      "medianAfter": 1647.5,
+      "gainPercent": 118.1
+    },
+    {
+      "engine": "python",
+      "mode": "write-only",
+      "workers": 8,
+      "objectKiB": 64,
+      "operations": 3072,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        314.89,
+        348.88,
+        265.95
+      ],
+      "after": [
+        960.84,
+        960.44,
+        866.44
+      ],
+      "medianBefore": 314.89,
+      "medianAfter": 960.44,
+      "gainPercent": 205.0
+    },
+    {
+      "engine": "python",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 1024,
+      "operations": 768,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        511.06,
+        447.53,
+        457.16
+      ],
+      "after": [
+        934.72,
+        882.01,
+        959.09
+      ],
+      "medianBefore": 457.16,
+      "medianAfter": 934.72,
+      "gainPercent": 104.5
+    },
+    {
+      "engine": "python",
+      "mode": "write-only",
+      "workers": 16,
+      "objectKiB": 8192,
+      "operations": 96,
+      "checksPassed": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "before": [
+        253.82,
+        227.42,
+        221.1
+      ],
+      "after": [
+        270.94,
+        220.09,
+        264.78
+      ],
+      "medianBefore": 227.42,
+      "medianAfter": 264.78,
+      "gainPercent": 16.4
+    },
+    {
+      "engine": "python",
+      "mode": "read-heavy",
+      "workers": 8,
+      "objectKiB": 1024,
+      "operations": 512,
+      "checksPassed": [
+        325,
+        325,
+        325,
+        325,
+        325,
+        325
+      ],
+      "before": [
+        645.12,
+        562.69,
+        586.0
+      ],
+      "after": [
+        1128.95,
+        799.26,
+        1004.05
+      ],
+      "medianBefore": 586.0,
+      "medianAfter": 1004.05,
+      "gainPercent": 71.3
+    }
+  ],
+  "transfer": {
+    "engine": "rust-raw",
+    "unit": "MiB/s",
+    "sizeMiB": 256,
+    "partMiB": 8,
+    "workers": 8,
+    "before": [
+      1969.34,
+      1332.09,
+      1608.84,
+      1882.96,
+      1681.34,
+      1812.46,
+      1561.7
+    ],
+    "after": [
+      1938.72,
+      1646.24,
+      1934.14,
+      1981.1,
+      1806.36,
+      1948.47,
+      1378.62
+    ],
+    "medianBefore": 1681.34,
+    "medianAfter": 1934.14,
+    "gainPercent": 15.0
+  },
+  "flutterVerification": {
+    "engines": [
+      "rust-raw",
+      "rust",
+      "go",
+      "java",
+      "python"
+    ],
+    "count": 480,
+    "objectBytes": 4026531840,
+    "roundTripMiBPerEngine": 128,
+    "verified": {
+      "rust-raw": {
+        "count": 96,
+        "bytes": 805306368,
+        "roundTripSha256": "50a0569f417f344145fd622846c1a71167aad0169ce56c4dcd8b96bc33837960"
+      },
+      "rust": {
+        "count": 96,
+        "bytes": 805306368,
+        "roundTripSha256": "50a0569f417f344145fd622846c1a71167aad0169ce56c4dcd8b96bc33837960"
+      },
+      "go": {
+        "count": 96,
+        "bytes": 805306368,
+        "roundTripSha256": "50a0569f417f344145fd622846c1a71167aad0169ce56c4dcd8b96bc33837960"
+      },
+      "java": {
+        "count": 96,
+        "bytes": 805306368,
+        "roundTripSha256": "50a0569f417f344145fd622846c1a71167aad0169ce56c4dcd8b96bc33837960"
+      },
+      "python": {
+        "count": 96,
+        "bytes": 805306368,
+        "roundTripSha256": "50a0569f417f344145fd622846c1a71167aad0169ce56c4dcd8b96bc33837960"
+      }
+    }
+  }
+}

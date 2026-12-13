@@ -23,6 +23,7 @@ public final class TransferRegressionTest {
         ReviewRegressionTest.run();
         EncryptionRegressionTest.run();
         S3ConformanceTest.run();
+        BenchmarkRegressionTest.run();
         System.out.println("Transfer regression checks passed (multipart limits, publication, bounded tasks, source snapshots, range retries, cleanup).");
     }
 

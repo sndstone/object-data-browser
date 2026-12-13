@@ -64,6 +64,7 @@ class ConformanceController extends ChangeNotifier {
   DateTime? liveEngineStartedAt;
   ConformanceEndpoint? _liveEndpoint;
   String? _liveEngineLabel;
+  ConformanceEngineRun? _liveSnapshot;
 
   bool get available => isDesktop && transport != null;
   bool get running => _cancellation != null;
@@ -76,7 +77,7 @@ class ConformanceController extends ChangeNotifier {
     if (current?.engines.any((e) => e.engineId == engineId) ?? false) {
       return null;
     }
-    return ConformanceEngineRun(
+    return _liveSnapshot ??= ConformanceEngineRun(
       engineId: engineId,
       runId: current?.id ?? 'live',
       startedAt: liveEngineStartedAt ?? current?.startedAt ?? DateTime.now(),
@@ -84,7 +85,8 @@ class ConformanceController extends ChangeNotifier {
       endpoint: _liveEndpoint?.displayHost ?? '',
       region: _liveEndpoint?.region ?? '',
       pathStyle: _liveEndpoint?.pathStyle ?? false,
-      checks: List<ConformanceCheckResult>.unmodifiable(liveChecks),
+      checks: liveChecks,
+      readOnlyChecks: true,
       status: ConformanceRunStatus.running,
     );
   }
@@ -218,9 +220,9 @@ class ConformanceController extends ChangeNotifier {
         final descriptor = engines.where((e) => e.id == engineId).firstOrNull;
         liveEngine = engineId;
         liveEngineStartedAt = DateTime.now();
-        _liveEngineLabel = descriptor == null
-            ? 'running…'
-            : '${descriptor.label} (running…)';
+        _liveEngineLabel =
+            descriptor == null ? 'running…' : '${descriptor.label} (running…)';
+        _liveSnapshot = null;
         liveChecks.clear();
         progress = null;
         _notify();
@@ -232,7 +234,10 @@ class ConformanceController extends ChangeNotifier {
           onProgress: (value) {
             progress = value;
             final result = value.lastResult;
-            if (result != null) liveChecks.add(result);
+            if (result != null) {
+              liveChecks.add(result);
+              _liveSnapshot = null;
+            }
             _notify();
           },
         );
@@ -253,6 +258,7 @@ class ConformanceController extends ChangeNotifier {
       liveEngineStartedAt = null;
       _liveEndpoint = null;
       _liveEngineLabel = null;
+      _liveSnapshot = null;
       liveChecks.clear();
       progress = null;
       _notify();

@@ -295,6 +295,23 @@ class _TaskActions extends StatelessWidget {
   const _TaskActions({required this.controller, required this.task});
   final AppController controller;
   final BrowserTaskRecord task;
+
+  Widget _retry(bool unsent) {
+    final count = controller.retryCount(task, unstarted: unsent);
+    final noun = count == 1 ? 'file' : 'files';
+    final label = unsent
+        ? 'Start $count unsent $noun'
+        : const {'cancelled', 'canceled'}.contains(task.status)
+            ? 'Restart $count cancelled $noun'
+            : 'Retry $count failed $noun';
+    return OutlinedButton.icon(
+        onPressed: controller.isBusy('retry-${task.id}')
+            ? null
+            : () => controller.retryTask(task, unstarted: unsent),
+        icon: Icon(unsent ? Icons.play_arrow : Icons.refresh, size: 18),
+        label: Text(label));
+  }
+
   @override
   Widget build(BuildContext context) =>
       Wrap(spacing: 8, runSpacing: 8, children: [
@@ -314,13 +331,11 @@ class _TaskActions extends StatelessWidget {
               icon: const Icon(Icons.stop_circle_outlined, size: 18),
               label: Text(
                   task.kind == BrowserTaskKind.benchmark ? 'Stop' : 'Cancel')),
-        if (controller.canRetryTask(task))
-          OutlinedButton.icon(
-              onPressed: controller.isBusy('retry-${task.id}')
-                  ? null
-                  : () => controller.retryTask(task),
-              icon: const Icon(Icons.refresh, size: 18),
-              label: const Text('Retry')),
+        for (final unsent in [false, true])
+          if (controller.retryCount(task, unstarted: unsent) > 0)
+            _retry(unsent),
+        if (task.status == 'unknown')
+          const Text('Check the destination before starting another transfer.'),
         if (task.isFailedLike)
           TextButton.icon(
               onPressed: controller.openErrorDetails,

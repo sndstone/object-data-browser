@@ -312,7 +312,9 @@ class ClientEncryptionEditor extends StatelessWidget {
             child: FilledButton.icon(
               onPressed: () => _edit(context),
               icon: const Icon(Icons.add),
-              label: const Text('Add vault rule'),
+              label: Text(bucketName != null && rules.isEmpty
+                  ? 'Add rule for a prefix'
+                  : 'Add vault rule'),
             ),
           ),
         ],

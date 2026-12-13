@@ -1,6 +1,10 @@
 # Backend Feature Matrix
 
-This file records platform and provider support for 2.3.0. Desktop advanced administration uses the bundled Python reference adapter; ordinary transfers use the selected engine. Android/iOS use the shared REST adapter for data and administration and a shared benchmark runtime. Native bridges retain health and basic S3 connection/listing operations. Capability gates and the exceptions below are part of the supported scope, rather than promises of identical SDK coverage.
+This guide covers the 2.4.1 source tree. Desktop transfers use the selected engine. Some advanced administration operations use the bundled Python adapter. Android and iOS share REST and benchmark implementations with native bridges for health and basic S3 connection and listing operations.
+
+Throughout the tables, **Rust** means the **Rust AWS SDK Engine**. The separate [Rust Raw HTTP Engine](rust-raw-engine.md) supports S3-compatible and AWS S3 profiles with static credentials and an optional session token. It supports SSE-S3 writes, multipart transfers and benchmarks. It excludes Azure, native GCS, client-side encryption and interactive transfer controls. Its benchmark controls are separate.
+
+Check the individual job for pause, resume and cancel support. Stopping a queue prevents the remaining files from starting. A request already in flight may still complete. Inspect the destination before retrying an unconfirmed outcome.
 
 ## Storage Providers
 

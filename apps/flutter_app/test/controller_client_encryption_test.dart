@@ -15,6 +15,8 @@ import 'object_encryption_test.dart' show encryptionProfile;
 
 class VaultRecordingEngine extends MockEngineService {
   bool supported = true, fail = false;
+  int capabilityCalls = 0;
+  void Function()? onDownload;
   final uploads = <Map<String, Object?>>[],
       downloads = <Map<String, Object?>>[];
   TransferJob job(String direction) => TransferJob(
@@ -30,19 +32,22 @@ class VaultRecordingEngine extends MockEngineService {
       canResume: false);
   @override
   Future<List<CapabilityDescriptor>> getCapabilities(
-          {required String engineId, required EndpointProfile profile}) async =>
-      [
-        CapabilityDescriptor(
-            key: 'object.clientEncryption',
-            label: 'Client-side encryption',
-            state: supported
-                ? CapabilityState.supported
-                : CapabilityState.unsupported),
-        const CapabilityDescriptor(
-            key: 'object.encryption.sse-s3',
-            label: 'SSE-S3',
-            state: CapabilityState.supported),
-      ];
+      {required String engineId, required EndpointProfile profile}) async {
+    capabilityCalls++;
+    return [
+      CapabilityDescriptor(
+          key: 'object.clientEncryption',
+          label: 'Client-side encryption',
+          state: supported
+              ? CapabilityState.supported
+              : CapabilityState.unsupported),
+      const CapabilityDescriptor(
+          key: 'object.encryption.sse-s3',
+          label: 'SSE-S3',
+          state: CapabilityState.supported),
+    ];
+  }
+
   @override
   Future<TransferJob> startUpload(
       {required String engineId,
@@ -79,9 +84,11 @@ class VaultRecordingEngine extends MockEngineService {
       ObjectEncryption? encryption,
       Map<String, Object?>? clientEncryption}) async {
     downloads.add({
+      'path': destinationPath,
       'keys': keys,
       if (clientEncryption != null) 'clientEncryption': clientEncryption
     });
+    onDownload?.call();
     return job('download');
   }
 
@@ -259,6 +266,40 @@ void main() {
     expect(engine.uploads, isEmpty);
     expect(controller.bannerMessage,
         contains('does not support client-side encryption'));
+  });
+
+  test(
+      'mixed downloads capture options and stored rows before the first dispatch',
+      () async {
+    vault();
+    await unlock();
+    final a = await object('a.txt.age', Uint8List.fromList([65]));
+    final b = await object('b.txt.age', Uint8List.fromList([66]));
+    controller.objects = [a, b];
+    final original = controller.settings.downloadPath;
+    engine.onDownload = () {
+      controller.settings =
+          controller.settings.copyWith(downloadPath: '/different');
+      controller.objects = const [];
+    };
+    await controller
+        .startSampleDownload(keysOverride: ['plain.txt', a.key, b.key]);
+    expect(engine.downloads, hasLength(3));
+    expect(engine.downloads.map((r) => r['path']), everyElement(original));
+    expect(engine.capabilityCalls, 1);
+  });
+
+  test('locking between encrypted children prevents the next dispatch',
+      () async {
+    vault();
+    await unlock();
+    final a = await object('a.txt.age', Uint8List.fromList([65]));
+    final b = await object('b.txt.age', Uint8List.fromList([66]));
+    controller.objects = [a, b];
+    engine.onDownload = controller.lockEncryptionKeyFile;
+    await controller.startSampleDownload(keysOverride: [a.key, b.key]);
+    expect(engine.downloads, hasLength(1));
+    expect(controller.transferJobs.single.status, 'failed');
   });
 
   test('download unwraps header and sends only one encrypted key per request',

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import secrets
+import shutil
 import signal
 import socket
 import statistics
@@ -123,7 +124,7 @@ def summarize(output):
     summaries = []
     print('Engine   Workload             Workers   Median ms     Rate', flush=True)
     for (engine, case, concurrency), rows in sorted(groups.items()):
-        rate_key = 'wallOpsPerSecond' if case == 'put_64k' else 'miBPerSecond'
+        rate_key = 'wallOpsPerSecond' if case.startswith('put_') else 'miBPerSecond'
         summary = {'engine': engine, 'case': case, 'concurrency': concurrency,
                    'repetitions': len(rows),
                    'medianElapsedMs': statistics.median(row['elapsedMs'] for row in rows)}
@@ -140,7 +141,8 @@ def summarize(output):
     flutter_pids = {p['pid'] for sample in samples for p in sample['processes']
                     if p['name'] == 'flutter_tester'}
     roles = {'minio': 'server', 's3-browser-go-engine': 'go',
-             's3-browser-rust-engine': 'rust', 'java': 'java'}
+             's3-browser-rust-engine': 'rust', 's3-browser-rust-raw-engine': 'rust-raw',
+             'java': 'java'}
     resources = {}
     for sample in samples:
         for process in sample['processes']:
@@ -170,13 +172,24 @@ def main():
     parser.add_argument('--repetitions', type=int, default=3)
     parser.add_argument('--transfer-mib', type=int, default=256)
     parser.add_argument('--operations', type=int, default=1024)
+    parser.add_argument('--put-kib', type=int, default=64,
+                        help='Size of each verified benchmark PUT in KiB (1–8192).')
     args = parser.parse_args()
+    if not 1 <= args.put_kib <= 8192:
+        parser.error('Use 1–8192 KiB per benchmark PUT.')
     if not 1 <= args.repetitions <= 10 or not 8 <= args.transfer_mib <= 1024:
         parser.error('Use 1–10 repetitions and 8–1024 MiB transfers.')
     if not 32 <= args.operations <= 10000:
         parser.error('Use 32–10000 operations.')
-    if not set(args.engines.split(',')) <= {'python', 'go', 'rust', 'java'}:
+    if not set(args.engines.split(',')) <= {'python', 'go', 'rust', 'rust-raw', 'java'}:
         parser.error('Unknown engine.')
+    # Every timed PUT uses a distinct key, retained until final verification.
+    cases = len(os.getenv('LOCAL_S3_BENCH_CONCURRENCY', '1,4,8').split(','))
+    put_bytes = (len(set(args.engines.split(','))) * args.repetitions * cases
+                 * args.operations * args.put_kib * 1024)
+    if put_bytes >= shutil.disk_usage(tempfile.gettempdir()).free:
+        parser.error(f'The PUTs alone need {put_bytes / 2**30:.1f} GiB of temporary space. '
+                     'Reduce the operation count, repetitions or object size.')
     for path in (args.server_binary, args.flutter, args.engine_root / 'manifest.json'):
         if not path.is_file():
             parser.error(f'Missing dependency: {path}')
@@ -213,7 +226,7 @@ def main():
             'platform': platform.platform(), 'architecture': platform.machine(),
             'logicalCpus': os.cpu_count(), 'engines': args.engines.split(','),
             'repetitions': args.repetitions, 'transferMiB': args.transfer_mib,
-            'operations': args.operations,
+            'operations': args.operations, 'putKiB': args.put_kib,
             'engineManifest': json.loads((args.engine_root / 'manifest.json').read_text()),
             'gitHead': subprocess.check_output(['git', 'rev-parse', 'HEAD'],
                                                cwd=ROOT, text=True).strip(),
@@ -264,6 +277,7 @@ def main():
                              LOCAL_S3_ENGINES=args.engines,
                              LOCAL_S3_REPETITIONS=str(args.repetitions),
                              LOCAL_S3_TRANSFER_MIB=str(args.transfer_mib),
+                             LOCAL_S3_PUT_KIB=str(args.put_kib),
                              LOCAL_S3_OPERATIONS=str(args.operations))
             sampler = threading.Thread(target=sample_processes,
                                        args=(stopped, output / 'resources.jsonl'), daemon=True)

@@ -67,6 +67,7 @@ class UploadBatch {
     _totalBytes = 0;
     // Validate every file before causing any external mutation.
     for (final path in paths) {
+      ActionScope.current?.check();
       final name = objectKeys[path] ?? p.basename(path);
       final key = '$prefix$name';
       // Engines may read a name differently from how it is matched here.
@@ -93,6 +94,7 @@ class UploadBatch {
       } else {
         _storedKeys[path] = validateStoredKey(key);
       }
+      ActionScope.current?.check();
       final int plaintextSize;
       try {
         plaintextSize = await File(path).length();
@@ -103,6 +105,7 @@ class UploadBatch {
         }
         rethrow;
       }
+      ActionScope.current?.check();
       // Measure a fresh header without retaining its key. The dispatched
       // attempt creates its own fresh header, key and nonce.
       final encryptedSizing = rule == null
@@ -119,6 +122,7 @@ class UploadBatch {
                         automatic: settings.dynamicMultipartSizing,
                         manualMiB: settings.multipartChunkMiB)
                   ));
+      ActionScope.current?.check();
       final size = encryptedSizing?.size ?? plaintextSize;
       final automatic = MultipartSizing.recommendedPartSizeMiB(size);
       final chunk = encryptedSizing?.chunk ??
@@ -266,13 +270,14 @@ class UploadBatch {
               : _safeText(result.outputLines.last);
           // A nonterminal response cannot authorize scheduling another file.
           if (!['failed', 'error'].contains(result.status)) {
+            _unknown = true;
             _cancelled = true;
           }
         }
         onFile(
             i,
             paths[i],
-            result.status,
+            _unknown ? 'unknown' : result.status,
             result.outputLines.isEmpty
                 ? result.status
                 : _safeText(result.outputLines.last),
@@ -289,7 +294,7 @@ class UploadBatch {
                 : 'Upload cancelled.',
             _child);
       } catch (error) {
-        _unknown = error is EngineException &&
+        _unknown = error is! EngineException ||
             error.details?['outcomeUnknown'] == true;
         if (!_unknown) _failed++;
         _failureMessage = _safeText(error.toString());
@@ -339,6 +344,6 @@ class UploadBatch {
       'resume' => await engine.resumeTransfer(engineId: engineId, jobId: child.id),
       _ => await engine.cancelTransfer(engineId: engineId, jobId: child.id),
     };
-    consume(result);
+    if (_dispatching && !_done && _child?.id == child.id) consume(result);
   }
 }

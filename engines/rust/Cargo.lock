@@ -1629,6 +1629,7 @@ version = "2.4.1"
 dependencies = [
  "aws-config",
  "aws-credential-types",
+ "aws-runtime",
  "aws-sdk-s3",
  "aws-smithy-checksums",
  "aws-smithy-http-client",

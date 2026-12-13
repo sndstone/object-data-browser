@@ -7,15 +7,32 @@ extension AppControllerClientEncryption on AppController {
               .any((rule) => rule.bucket == bucket) ??
           false);
 
-  bool get clientKeyUnlockRequired =>
-      _encryptionKeyStore?.isUnlocked != true &&
-      (bannerMessage?.contains('Unlock your encryption key file') == true ||
-          clientRuleFor(currentPrefix) != null ||
-          objects.any((o) =>
-              clientRuleFor(o.key) != null &&
-              o.key.split('/').any(looksLikeVaultToken)));
+  bool get clientKeyUnlockRequired {
+    if (_encryptionKeyStore?.isUnlocked == true) return false;
+    if (bannerMessage?.contains('Unlock your encryption key file') == true) {
+      return true;
+    }
+    final bucket = selectedBucket?.name;
+    if (bucket == null || !canUnlockBucketVault(bucket)) return false;
+    if (clientRuleFor(currentPrefix) != null) return true;
+    final input = (
+      objects,
+      objects.length,
+      selectedProfile?.clientEncryptionRules,
+      bucket,
+      _nameKeyGeneration
+    );
+    if (_unlockEvidenceInput != input) {
+      _hasLockedNames = objects.any((o) =>
+          clientRuleFor(o.key) != null &&
+          o.key.split('/').any(looksLikeVaultToken));
+      _unlockEvidenceInput = input;
+    }
+    return _hasLockedNames;
+  }
 
   void _clearNameKeys() {
+    _unlockEvidenceInput = null;
     _nameKeyGeneration++;
     for (final key in _vaultNameKeys.values) {
       key.wipe();
@@ -693,11 +710,11 @@ extension AppControllerClientEncryption on AppController {
     if (selectedProfile == null || selectedBucket == null) return null;
     final cached = _clientPlaintextSizes[
         _encryptionIdentity(selectedProfile!, selectedBucket!.name, key)];
+    if (cached == null) return null;
     final object = selectedObject?.key == key
         ? selectedObject
         : objects.where((o) => o.key == key).firstOrNull;
-    return cached != null &&
-            object != null &&
+    return object != null &&
             cached.storedSize == object.size &&
             cached.etag == object.etag
         ? cached.plaintextSize
@@ -811,14 +828,20 @@ extension AppControllerClientEncryption on AppController {
     }
   }
 
-  Future<TransferJob> _startClientDownload(
-      EndpointProfile profile, String bucket, String key, String engine,
-      {bool attach = true}) async {
-    await _requireClientEncryptionCapability(profile, engine);
+  Future<TransferJob> _startClientDownload(EndpointProfile profile,
+      String bucket, String key, RetryRoute route, DownloadOptions options,
+      {Map<String, ObjectEntry>? batchObjects}) async {
+    final engine = route.engine;
+    final object = batchObjects != null
+        ? batchObjects[key]
+        : objects.where((o) => o.key == key && !o.isFolder).firstOrNull ??
+            (selectedObject?.key == key ? selectedObject : null);
+    if (batchObjects == null) {
+      await _requireClientEncryptionCapability(profile, engine);
+    }
+    ActionScope.current?.check();
     // Check the lock before requesting any presigned URL or ciphertext.
     await _vaultIdentities();
-    final object = objects.where((o) => o.key == key).firstOrNull ??
-        (selectedObject?.key == key ? selectedObject : null);
     if (object == null) {
       throw const EngineException(
         code: ErrorCode.invalidConfig,
@@ -849,7 +872,9 @@ extension AppControllerClientEncryption on AppController {
       }
       // Engines accept one plain file name. A decoded name may hold a
       // backslash (legal on macOS and Linux), which they reject.
-      final visibleName = visibleObjectKey(object)
+      ActionScope.current?.check();
+      final rule = clientRuleFor(key, profile: profile, bucket: bucket)!;
+      final visibleName = decodeVaultKey(key, rule, _vaultNameKeys, file: true)
           .split('/')
           .last
           .replaceAll(RegExp(r'[\\\x00]'), '_');
@@ -861,10 +886,10 @@ extension AppControllerClientEncryption on AppController {
         profile: profile,
         bucketName: bucket,
         keys: [key],
-        destinationPath: settings.downloadPath,
-        conflictPolicy: settings.downloadConflictPolicy,
-        multipartThresholdMiB: settings.multipartThresholdMiB,
-        multipartChunkMiB: settings.multipartChunkMiB,
+        destinationPath: options.path,
+        conflictPolicy: options.conflict,
+        multipartThresholdMiB: options.threshold,
+        multipartChunkMiB: options.chunk,
         encryption: providerEncryption,
         clientEncryption: {
           ...header.downloadParameters,
@@ -886,19 +911,9 @@ extension AppControllerClientEncryption on AppController {
       _activeDownloadNames.remove(key);
       header.dispose();
     }
-    if (!attach) return job;
-    // The closure retains only routing metadata. A retry unwraps the header anew.
-    _retryTransfers[job.id] = () async {
-      if (activeEngineId != engine ||
-          selectedProfile?.id != profile.id ||
-          selectedBucket?.name != bucket) {
-        showBannerMessage(
-            'Select the original connection, engine and bucket before retrying.',
-            severity: BannerSeverity.warning);
-        return;
-      }
-      await startSampleDownload(key: key);
-    };
+    if (batchObjects != null) return job;
+    _retryTransfers[job.id] =
+        TransferRetry.download(route, [key], options, false);
     _jobEngineOwners[job.id] = engine;
     transferJobs = [job, ...transferJobs];
     _trackTransferJob(job);
@@ -914,52 +929,63 @@ extension AppControllerClientEncryption on AppController {
   }
 
   Future<void> _startClientDownloadBatch(EndpointProfile profile, String bucket,
-      List<String> keys, String engine) async {
+      List<String> keys, RetryRoute route, DownloadOptions options) async {
+    final engine = route.engine;
+    final requested = keys.toSet();
+    final selected = <String, ObjectEntry>{
+      if (selectedObject != null && requested.contains(selectedObject!.key))
+        selectedObject!.key: selectedObject!,
+      for (final object in objects)
+        if (!object.isFolder && requested.contains(object.key))
+          object.key: object,
+    };
     await _requireClientEncryptionCapability(profile, engine);
+    ActionScope.current?.check();
     await _vaultIdentities();
     final id = 'download-batch-${DateTime.now().microsecondsSinceEpoch}';
-    final destination = settings.downloadPath;
-    final conflict = settings.downloadConflictPolicy;
-    final threshold = settings.multipartThresholdMiB;
-    final chunk = settings.multipartChunkMiB;
     final batch = DownloadBatch(
         id: id,
         keys: keys,
         dispatch: (key) async {
+          ActionScope.current?.check();
           if (clientRuleFor(key, profile: profile, bucket: bucket) != null &&
               key.endsWith('.age')) {
-            return _startClientDownload(profile, bucket, key, engine,
-                attach: false);
+            return _startClientDownload(profile, bucket, key, route, options,
+                batchObjects: selected);
           }
+          final encryption = await _downloadEncryption(profile, bucket, [key]);
+          ActionScope.current?.check();
           return _engineService.startDownload(
               engineId: engine,
               profile: profile,
               bucketName: bucket,
               keys: [key],
-              destinationPath: destination,
-              conflictPolicy: conflict,
-              multipartThresholdMiB: threshold,
-              multipartChunkMiB: chunk,
-              encryption: await _downloadEncryption(profile, bucket, [key]));
+              destinationPath: options.path,
+              conflictPolicy: options.conflict,
+              multipartThresholdMiB: options.threshold,
+              multipartChunkMiB: options.chunk,
+              encryption: encryption);
         },
         onUpdate: (job) {
+          if (const {'failed', 'error', 'cancelled', 'canceled'}
+              .contains(job.status)) {
+            final index = job.itemsCompleted ?? 0;
+            final failed = job.status == 'failed' || job.status == 'error';
+            if (failed && index < keys.length) {
+              _retryTransfers[id] =
+                  TransferRetry.download(route, [keys[index]], options, false);
+            }
+            final start = index + (failed ? 1 : 0);
+            if (start < keys.length) {
+              _unstartedTransfers[id] = TransferRetry.download(
+                  route, keys.sublist(start), options, false);
+            }
+          }
           _jobEngineOwners[id] = engine;
           bannerTaskId = id;
           _replaceTransfer(job);
           _trackTransferJob(job);
-          _notifyEncryptionChanged();
         });
-    _retryTransfers[id] = () async {
-      if (activeEngineId == engine &&
-          selectedProfile?.id == profile.id &&
-          selectedBucket?.name == bucket) {
-        await startSampleDownload(keysOverride: keys);
-      } else {
-        showBannerMessage(
-            'Select the original connection, engine and bucket before retrying.',
-            severity: BannerSeverity.warning);
-      }
-    };
     _downloadBatch = batch;
     final release = ActionScope.current?.onCancel(batch.stopQueuedFiles);
     try {

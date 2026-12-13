@@ -438,12 +438,13 @@ def test_native_benchmark_reports_real_retries_and_failures(native_engine, s3_fi
     assert state['processedCount'] == (1 if expected_status == 'completed' else 0)
 
 
-@pytest.mark.parametrize('validate,algorithm,corrupt', [(False, 'sha256', False)] +
-                         [(True, algorithm, corrupt) for algorithm in ['sha256', 'sha1', 'md5', 'crc32', 'crc32c'] for corrupt in [False, True]])
-def test_native_streamed_benchmark_get_validates_pattern_without_full_object_buffers(native_engine, s3_fixture, tmp_path, validate, algorithm, corrupt):
+@pytest.mark.parametrize('validate,algorithm,corrupt,fixed', [(False, 'sha256', False, False)] +
+                         [(True, algorithm, corrupt, False) for algorithm in ['sha256', 'sha1', 'md5', 'crc32', 'crc32c'] for corrupt in [False, True]] +
+                         [(True, 'sha256', corrupt, True) for corrupt in [False, True]])
+def test_native_streamed_benchmark_get_validates_pattern_without_full_object_buffers(native_engine, s3_fixture, tmp_path, validate, algorithm, corrupt, fixed):
     engine, _ = native_engine; profile, fixture = s3_fixture
     fixture.corrupt_get = corrupt
-    config = benchmark_config(tmp_path, inMemoryData=False, workloadType='custom', writePercent=1,
+    config = benchmark_config(tmp_path, inMemoryData=fixed, randomData=not fixed, workloadType='custom', writePercent=1,
                               readPercent=4, deletePercent=0, validateChecksum=validate, checksumAlgorithm=algorithm)
     started = engine.request('startBenchmark', {'profile': profile, 'config': config})
     assert started['ok'], started

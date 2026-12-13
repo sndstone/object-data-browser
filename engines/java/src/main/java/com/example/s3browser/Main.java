@@ -97,11 +97,13 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -1830,6 +1832,16 @@ public final class Main {
         return DeleteAll.cancel(params);
     }
 
+    private static final Map<String, BenchmarkRuntime.Session> LIVE_BENCHMARKS =
+            new ConcurrentHashMap<>();
+    private static final Map<String, Map<String, Object>> COMPLETED_BENCHMARKS =
+            Collections.synchronizedMap(new LinkedHashMap<>(8, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Map<String, Object>> eldest) {
+                    return size() > 4;
+                }
+            });
+
     private static synchronized Map<String, Object> startBenchmark(JsonNode params) throws IOException {
         if (!params.hasNonNull("profile")) {
             throw new SidecarException(
@@ -1840,224 +1852,292 @@ public final class Main {
         if (LIVE_BENCHMARKS.size() >= 4)
             throw new SidecarException("invalid_config", "Stop an existing benchmark before starting another (maximum four live runs).");
         String runId = "bench-" + UUID.randomUUID().toString().substring(0, 8);
+        Map<String, Object> rawConfig = MAPPER.convertValue(config, new TypeReference<Map<String, Object>>() {});
         Map<String, Object> benchmarkConfig = benchmarkConfigWithRunDir(
             MAPPER.convertValue(SecretHygiene.clean(config), new TypeReference<Map<String, Object>>() {}),
             runId
         );
-        Map<String, Object> state =
-                orderedMap(
-                        "id",
-                        runId,
-                        "profile",
-                        MAPPER.convertValue(
-                                params.path("profile"),
-                                new TypeReference<Map<String, Object>>() {}),
-                        "profileId",
-                        params.path("profile").path("id").asText(null),
-                        "config",
-                        benchmarkConfig,
-                        "status",
-                        "running",
-                        "processedCount",
-                        0,
-                        "startedAt",
-                        nowIso(),
-                        "lastUpdatedAt",
-                        nowIso(),
-                        "activeElapsedSeconds",
-                        0.0,
-                        "completedAt",
-                        null,
-                        "averageLatencyMs",
-                        0,
-                        "throughputOpsPerSecond",
-                        0,
-                        "liveLog",
-                        List.of("Benchmark scheduled."),
-                        "resultSummary",
-                        null,
-                        "history",
-                        List.of(),
-                        "activeObjects",
-                        List.of(),
-                        "nextObjectIndex",
-                        0,
-                        "nextActiveIndex",
-                        0,
-                        "nextSizeIndex",
-                        0,
-                        "benchmarkPrefix",
-                        benchmarkBasePrefix(
-                                MAPPER.convertValue(
-                                        config, new TypeReference<Map<String, Object>>() {}),
-                                runId));
-        @SuppressWarnings("unchecked")
-        Map<String, Object> configMap = (Map<String, Object>) state.get("config");
-        @SuppressWarnings("unchecked")
-        Map<String, Object> profileMap = (Map<String, Object>) state.get("profile");
-        appendBenchmarkLog(
-            state,
+        Map<String, Object> profileMap = MAPPER.convertValue(
+            params.path("profile"),
+            new TypeReference<Map<String, Object>>() {}
+        );
+        parseProfile(params.path("profile"));
+        String startedAt = nowIso();
+        BenchmarkRuntime.Session session = new BenchmarkRuntime.Session(
+            runId,
+            params.path("profile").path("id").asText(null),
+            profileMap,
+            benchmarkConfig,
+            benchmarkBasePrefix(rawConfig, runId),
+            startedAt
+        );
+        session.appendLog("Benchmark scheduled.");
+        session.appendLog(
             "Benchmark target bucket: "
-                + String.valueOf(configMap.getOrDefault("bucketName", ""))
+                + String.valueOf(benchmarkConfig.getOrDefault("bucketName", ""))
                 + " via "
                 + String.valueOf(profileMap.getOrDefault("endpointUrl", ""))
                 + "."
         );
-        parseProfile(params.path("profile"));
         String generation = UUID.randomUUID().toString();
-        state.put("workerGeneration", generation);
-        writeBenchmarkState(state);
-        LIVE_BENCHMARKS.put(runId, state);
-        synchronized (state) {
-            spawnBenchmarkWorker(state, generation);
-            return publicBenchmarkState(state);
+        session.workerGeneration = generation;
+        Map<String, Object> initialPublic = publicBenchmarkState(session.captureSnapshot().toPublicState(false));
+        writeBenchmarkState(initialPublic);
+        LIVE_BENCHMARKS.put(runId, session);
+        synchronized (session.lock) {
+            spawnBenchmarkWorker(session, generation);
         }
+        return initialPublic;
     }
 
-    private static final Map<String, Map<String, Object>> LIVE_BENCHMARKS =
-            new ConcurrentHashMap<>();
-
+    @SuppressWarnings("unchecked")
     private static Map<String, Object> publicBenchmarkState(Map<String, Object> state) {
-        Map<String, Object> clean = new LinkedHashMap<>(state);
-        clean.remove("profile");
-        clean.remove("workerGeneration");
-        return MAPPER.convertValue(SecretHygiene.clean(clean), new TypeReference<Map<String, Object>>() {});
-    }
-
-    private static Map<String, Object> liveBenchmark(JsonNode params) throws IOException {
-        String id = requiredText(params, "runId", "Benchmark run ID is required.");
-        Map<String, Object> live = LIVE_BENCHMARKS.get(id);
-        if (live != null) return live;
-        var state = readBenchmarkState(id);
-        if ("running".equals(state.get("status"))) {
-            state.put("status", "paused");
-            appendBenchmarkLog(
-                    state, "Engine restarted; resume with the owning endpoint credentials.");
+        Map<String, Object> copy = new LinkedHashMap<>(state.size() + 2);
+        for (Map.Entry<String, Object> entry : state.entrySet()) {
+            String key = entry.getKey();
+            if ("profile".equals(key) || "workerGeneration".equals(key)) continue;
+            copy.put(key, entry.getValue());
         }
-        if (!"paused".equals(state.get("status"))) return state;
-        if (LIVE_BENCHMARKS.size() >= 4) throw new SidecarException("invalid_config", "Maximum four live benchmark runs.");
-        var existing = LIVE_BENCHMARKS.putIfAbsent(id, state);
-        return existing == null ? state : existing;
+        return (Map<String, Object>) SecretHygiene.clean(copy);
     }
 
-    private static void spawnBenchmarkWorker(Map<String, Object> state, String generation) {
-        Profile ownerProfile = benchmarkProfile(state);
-        var ownerConfig = new LinkedHashMap<>((Map<String, Object>) state.get("config"));
+    private static BenchmarkRuntime.Session liveBenchmark(JsonNode params) throws IOException {
+        String id = requiredText(params, "runId", "Benchmark run ID is required.");
+        BenchmarkRuntime.Session live = LIVE_BENCHMARKS.get(id);
+        if (live != null) return live;
+        Map<String, Object> completed = COMPLETED_BENCHMARKS.get(id);
+        if (completed != null) return BenchmarkRuntime.Session.fromPersistedState(completed);
+        var state = readBenchmarkState(id);
+        BenchmarkRuntime.Session restored = BenchmarkRuntime.Session.fromPersistedState(state);
+        if ("running".equals(restored.status)) {
+            restored.status = "paused";
+            restored.appendLog("Engine restarted; resume with the owning endpoint credentials.");
+        }
+        if (!"paused".equals(restored.status)) return restored;
+        if (LIVE_BENCHMARKS.size() >= 4) throw new SidecarException("invalid_config", "Maximum four live benchmark runs.");
+        var existing = LIVE_BENCHMARKS.putIfAbsent(id, restored);
+        return existing == null ? restored : existing;
+    }
+
+    private static void spawnBenchmarkWorker(BenchmarkRuntime.Session session, String generation) {
+        Profile ownerProfile = benchmarkProfile(session.profile, session.config);
+        Map<String, Object> ownerConfig = new LinkedHashMap<>(session.config);
+        boolean chunked = "awsS3".equals(ownerProfile.endpointType)
+                || shouldUseChunkedBenchmarkSigning(ownerConfig);
+        session.workerActive = true;
         Thread worker =
                 new Thread(
                         () -> {
                             try (BenchmarkRuntime resources = new BenchmarkRuntime(ownerConfig);
-                                 S3Client client = createClient(ownerProfile)) {
-                            while (true) {
-                                synchronized (state) {
-                                    if (!"running".equals(state.get("status"))
-                                            || !generation.equals(state.get("workerGeneration")))
+                                 S3Client client = buildBenchmarkClient(ownerProfile, chunked)) {
+                                synchronized (session.lock) {
+                                    if (!"running".equals(session.status)
+                                            || !generation.equals(session.workerGeneration)) {
                                         return;
-                                    try {
-                                        materializeBenchmarkState(state, resources, client);
-                                    } catch (Exception error) {
-                                        state.put("status", "failed");
-                                        appendBenchmarkLog(
-                                                state,
-                                                "Benchmark failed: " + mapException(error).message);
-                                        try {
-                                            writeBenchmarkState(state);
-                                        } catch (IOException ignored) {
-                                        }
                                     }
-                                    if (!"running".equals(state.get("status"))) return;
+                                    session.startClock();
+                                }
+                                if (session.writeOnly) {
+                                    runWriteOnlyBenchmark(session, client, resources, generation);
+                                } else {
+                                    runMixedBenchmark(session, client, resources, generation);
+                                }
+                                BenchmarkRuntime.Snapshot finalSnap = null;
+                                String finalStatus = null;
+                                synchronized (session.lock) {
+                                    session.stopClock();
+                                    resources.flushRecords();
+                                    if (session.failed) {
+                                        finalStatus = "failed";
+                                        session.status = "failed";
+                                        session.completedAt = nowIso();
+                                        session.appendLog("Benchmark failed: " + mapException(session.failure).message);
+                                    } else if (!session.pauseRequested && !session.stopRequested
+                                            && "running".equals(session.status)
+                                            && generation.equals(session.workerGeneration)) {
+                                        finalStatus = "completed";
+                                        if (!session.operationCountMode && session.baseElapsedSeconds < session.durationSeconds) {
+                                            session.baseElapsedSeconds = session.durationSeconds;
+                                        }
+                                        session.completedAt = nowIso();
+                                        session.appendLog("Benchmark completed after " + session.processedCount + " request(s).");
+                                        // Capture snapshot as completed while status transitions after disk flush.
+                                        session.status = "completed";
+                                    }
+                                    if (session.debugMode) {
+                                        emitStructuredLog(
+                                                "DEBUG",
+                                                "BenchmarkTrace",
+                                                "Benchmark status="
+                                                        + session.status
+                                                        + " processed="
+                                                        + session.processedCount
+                                                        + " elapsedSeconds="
+                                                        + String.format(java.util.Locale.US, "%.2f", session.currentElapsedSeconds()),
+                                                "benchmark");
+                                    }
+                                    if (finalStatus != null) {
+                                        finalSnap = session.captureSnapshot();
+                                        // Hold status visible as running until outputs are written on disk.
+                                        session.status = "running";
+                                    }
+                                }
+                                if (finalSnap != null) {
+                                    Map<String, Object> persisted = persistBenchmarkSnapshot(finalSnap, true);
+                                    synchronized (session.lock) {
+                                        session.status = finalStatus;
+                                        session.profile = null;
+                                        session.workerGeneration = null;
+                                        COMPLETED_BENCHMARKS.put(session.id, persisted);
+                                        LIVE_BENCHMARKS.remove(session.id, session);
+                                    }
+                                }
+                            } catch (Exception error) {
+                                BenchmarkRuntime.Snapshot failedSnap;
+                                synchronized (session.lock) {
+                                    session.stopClock();
+                                    session.status = "failed";
+                                    session.completedAt = nowIso();
+                                    session.errorCount++;
+                                    session.appendLog("Benchmark failed: " + mapException(error).message);
+                                    failedSnap = session.captureSnapshot();
+                                    session.profile = null;
+                                    session.workerGeneration = null;
                                 }
                                 try {
-                                    Thread.sleep(1);
-                                } catch (InterruptedException error) {
-                                    Thread.currentThread().interrupt();
-                                    return;
-                                }
-                            }
-                            } catch (Exception error) {
-                                synchronized (state) {
-                                    state.put("status", "failed");
-                                    state.put("completedAt", nowIso());
-                                    state.put("errorCount", asLong(state.get("errorCount")) + 1);
-                                    appendBenchmarkLog(state, "Benchmark failed: " + mapException(error).message);
-                                    state.put("resultSummary", benchmarkSummaryFromState(state));
-                                    try { writeBenchmarkState(state); persistBenchmarkOutputs(state); } catch (IOException ignored) {}
-                                }
+                                    Map<String, Object> persisted = persistBenchmarkSnapshot(failedSnap, true);
+                                    COMPLETED_BENCHMARKS.put(session.id, persisted);
+                                } catch (IOException ignored) {}
+                                LIVE_BENCHMARKS.remove(session.id, session);
                             } finally {
-                                synchronized (state) {
-                                    if (!"running".equals(state.get("status"))) {
-                                        state.remove("profile");
-                                        LIVE_BENCHMARKS.remove(String.valueOf(state.get("id")), state);
-                                    }
+                                synchronized (session.lock) {
+                                    session.workerActive = false;
+                                    session.lock.notifyAll();
                                 }
                             }
                         },
-                        "s3-benchmark-" + state.get("id"));
+                        "s3-benchmark-" + session.id);
         worker.setDaemon(true);
         worker.start();
     }
 
-    private static Map<String, Object> getBenchmarkStatus(JsonNode params) throws IOException {
-        var state = liveBenchmark(params);
-        synchronized (state) {
-            return publicBenchmarkState(state);
+    private static void awaitBenchmarkWorkerDrain(BenchmarkRuntime.Session session) {
+        synchronized (session.lock) {
+            boolean interrupted = false;
+            while (session.workerActive) {
+                try {
+                    session.lock.wait(25);
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+            if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    private static Map<String, Object> getBenchmarkStatus(JsonNode params) throws IOException {
+        String id = requiredText(params, "runId", "Benchmark run ID is required.");
+        BenchmarkRuntime.Session live = LIVE_BENCHMARKS.get(id);
+        if (live != null) {
+            BenchmarkRuntime.Snapshot snap;
+            synchronized (live.lock) {
+                snap = live.captureSnapshot();
+            }
+            return publicBenchmarkState(snap.toPublicState(true));
+        }
+        Map<String, Object> completed = COMPLETED_BENCHMARKS.get(id);
+        if (completed != null) {
+            return publicBenchmarkState(completed);
+        }
+        BenchmarkRuntime.Session restored = liveBenchmark(params);
+        BenchmarkRuntime.Snapshot snap;
+        synchronized (restored.lock) {
+            snap = restored.captureSnapshot();
+        }
+        return publicBenchmarkState(snap.toPublicState(true));
     }
 
     private static Map<String, Object> pauseBenchmark(JsonNode params) throws IOException {
-        var state = liveBenchmark(params);
-        synchronized (state) {
-            if ("running".equals(state.get("status"))) {
-                refreshBenchmarkSnapshot(state);
-                state.put("status", "paused");
-                state.remove("workerGeneration");
-                state.remove("profile");
-                appendBenchmarkLog(state, "Benchmark paused by user.");
-                writeBenchmarkState(state);
-                persistBenchmarkOutputs(state);
+        BenchmarkRuntime.Session session = liveBenchmark(params);
+        synchronized (session.lock) {
+            if (!"running".equals(session.status)) {
+                return publicBenchmarkState(session.captureSnapshot().toPublicState(true));
             }
-            return publicBenchmarkState(state);
+            session.pauseRequested = true;
+            session.lock.notifyAll();
         }
+        awaitBenchmarkWorkerDrain(session);
+        BenchmarkRuntime.Snapshot snap;
+        synchronized (session.lock) {
+            if ("running".equals(session.status)) {
+                session.stopClock();
+                session.status = "paused";
+                session.workerGeneration = null;
+                session.profile = null;
+                session.appendLog("Benchmark paused by user.");
+            }
+            snap = session.captureSnapshot();
+        }
+        return persistBenchmarkSnapshot(snap, true);
     }
 
     private static Map<String, Object> resumeBenchmark(JsonNode params) throws IOException {
-        var state = liveBenchmark(params);
+        BenchmarkRuntime.Session session = liveBenchmark(params);
         String generation = UUID.randomUUID().toString();
-        synchronized (state) {
-            if (!"paused".equals(state.get("status"))) return publicBenchmarkState(state);
+        BenchmarkRuntime.Snapshot snap;
+        synchronized (session.lock) {
+            if (!"paused".equals(session.status)) {
+                return publicBenchmarkState(session.captureSnapshot().toPublicState(true));
+            }
             parseProfile(params.path("profile"));
-            if (state.get("profileId") != null
-                    && !state.get("profileId").equals(params.path("profile").path("id").asText()))
+            if (session.profileId != null
+                    && !session.profileId.equals(params.path("profile").path("id").asText()))
                 throw new SidecarException(
                         "invalid_config", "Resume requires the original endpoint profile.");
-            state.put(
-                    "profile",
-                    MAPPER.convertValue(
-                            params.path("profile"), new TypeReference<Map<String, Object>>() {}));
-            state.put("status", "running");
-            state.put("lastUpdatedAt", nowIso());
-            state.put("workerGeneration", generation);
-            appendBenchmarkLog(state, "Benchmark resumed by user.");
-            writeBenchmarkState(state);
-            spawnBenchmarkWorker(state, generation);
-            return publicBenchmarkState(state);
+            session.profile = MAPPER.convertValue(
+                    params.path("profile"), new TypeReference<Map<String, Object>>() {});
+            session.pauseRequested = false;
+            session.stopRequested = false;
+            session.failed = false;
+            session.failure = null;
+            session.dispatchedOps = session.processedCount;
+            session.inFlightKeys.clear();
+            session.inFlightNewKeys = 0;
+            session.status = "running";
+            session.lastUpdatedAt = nowIso();
+            session.workerGeneration = generation;
+            session.appendLog("Benchmark resumed by user.");
+            snap = session.captureSnapshot();
+            Map<String, Object> resumedPublic = publicBenchmarkState(snap.toPublicState(false));
+            writeBenchmarkState(resumedPublic);
+            spawnBenchmarkWorker(session, generation);
+            return resumedPublic;
         }
     }
 
     private static Map<String, Object> stopBenchmark(JsonNode params) throws IOException {
-        var state = liveBenchmark(params);
-        synchronized (state) {
-            if ("running".equals(state.get("status"))) refreshBenchmarkSnapshot(state);
-            state.put("status", "stopped");
-            state.remove("workerGeneration");
-            state.remove("profile");
-            state.put("completedAt", nowIso());
-            state.put("resultSummary", benchmarkSummaryFromState(state));
-            appendBenchmarkLog(state, "Benchmark stopped by user.");
-            writeBenchmarkState(state);
-            persistBenchmarkOutputs(state);
-            return publicBenchmarkState(state);
+        BenchmarkRuntime.Session session = liveBenchmark(params);
+        synchronized (session.lock) {
+            if ("running".equals(session.status)) {
+                session.stopRequested = true;
+                session.lock.notifyAll();
+            }
         }
+        awaitBenchmarkWorkerDrain(session);
+        BenchmarkRuntime.Snapshot snap;
+        synchronized (session.lock) {
+            session.stopClock();
+            session.status = "stopped";
+            session.workerGeneration = null;
+            session.profile = null;
+            session.completedAt = nowIso();
+            session.appendLog("Benchmark stopped by user.");
+            snap = session.captureSnapshot();
+        }
+        Map<String, Object> persisted = persistBenchmarkSnapshot(snap, true);
+        COMPLETED_BENCHMARKS.put(session.id, persisted);
+        LIVE_BENCHMARKS.remove(session.id, session);
+        return persisted;
     }
 
     private static Map<String, Object> exportBenchmarkResults(JsonNode params) throws IOException {
@@ -2133,6 +2213,7 @@ public final class Main {
     }
 
     private static final Map<Profile, S3Client> CLIENTS = new LinkedHashMap<>();
+    private static final Map<Profile, S3Client> BENCHMARK_CLIENTS = new LinkedHashMap<>();
 
     private static synchronized S3Client buildClient(Profile profile) {
         S3Client existing = CLIENTS.get(profile);
@@ -2140,6 +2221,18 @@ public final class Main {
         S3Client built = createClient(profile);
         if (CLIENTS.size() >= 16) return built;
         CLIENTS.put(profile, built);
+        return clientLease(built);
+    }
+
+    private static synchronized S3Client buildBenchmarkClient(Profile profile, boolean chunkedEncoding) {
+        if (chunkedEncoding) {
+            return buildClient(profile);
+        }
+        S3Client existing = BENCHMARK_CLIENTS.get(profile);
+        if (existing != null) return clientLease(existing);
+        S3Client built = createClient(profile, false);
+        if (BENCHMARK_CLIENTS.size() >= 16) return built;
+        BENCHMARK_CLIENTS.put(profile, built);
         return clientLease(built);
     }
 
@@ -2181,12 +2274,31 @@ public final class Main {
         }
     }
 
+    private static final software.amazon.awssdk.core.interceptor.ExecutionInterceptor STRIP_EXPECT_INTERCEPTOR =
+            new software.amazon.awssdk.core.interceptor.ExecutionInterceptor() {
+                @Override
+                public software.amazon.awssdk.http.SdkHttpRequest modifyHttpRequest(
+                        software.amazon.awssdk.core.interceptor.Context.ModifyHttpRequest context,
+                        software.amazon.awssdk.core.interceptor.ExecutionAttributes attributes) {
+                    if (context.request() instanceof PutObjectRequest
+                            && context.httpRequest().firstMatchingHeader("Expect").isPresent()) {
+                        return context.httpRequest().toBuilder().removeHeader("Expect").build();
+                    }
+                    return context.httpRequest();
+                }
+            };
+
     private static S3Client createClient(Profile profile) {
+        return createClient(profile, true);
+    }
+
+    private static S3Client createClient(Profile profile, boolean chunkedEncoding) {
         SecretHygiene.disableWireLogging();
         ApacheHttpClient.Builder httpClient = ApacheHttpClient.builder()
             .connectionTimeout(Duration.ofSeconds(profile.connectTimeoutSeconds))
             .socketTimeout(Duration.ofSeconds(profile.readTimeoutSeconds))
             .maxConnections(profile.maxPoolConnections);
+        if (!chunkedEncoding) httpClient.expectContinueEnabled(false).tcpKeepAlive(true);
         if (!profile.caBundlePath.isBlank())
             httpClient.tlsTrustManagersProvider(() -> customCa(profile.caBundlePath));
         if (!profile.verifyTls) {
@@ -2200,6 +2312,7 @@ public final class Main {
                 .addExecutionInterceptor(new BenchmarkRuntime.Metrics())
                 .addExecutionInterceptor(new EncryptionErrors())
                 .addExecutionInterceptor(new RequestTimeouts(Duration.ofSeconds(profile.readTimeoutSeconds)));
+        if (!chunkedEncoding) overrideBuilder.addExecutionInterceptor(STRIP_EXPECT_INTERCEPTOR);
         if (profile.requesterPays) overrideBuilder.putHeader("x-amz-request-payer", "requester");
         if (!profile.expectedBucketOwner.isBlank())
             overrideBuilder.putHeader("x-amz-expected-bucket-owner", profile.expectedBucketOwner);
@@ -2214,7 +2327,10 @@ public final class Main {
             .endpointOverride(URI.create(profile.endpointUrl))
             .region(Region.of(profile.region))
             .credentialsProvider(credentialsProvider(profile))
-            .serviceConfiguration(S3Configuration.builder().pathStyleAccessEnabled(profile.pathStyle).build())
+            .serviceConfiguration(S3Configuration.builder()
+                    .pathStyleAccessEnabled(profile.pathStyle)
+                    .chunkedEncodingEnabled(chunkedEncoding)
+                    .build())
             .requestChecksumCalculation("awsS3".equals(profile.endpointType) ? software.amazon.awssdk.core.checksums.RequestChecksumCalculation.WHEN_SUPPORTED : software.amazon.awssdk.core.checksums.RequestChecksumCalculation.WHEN_REQUIRED)
             .responseChecksumValidation("awsS3".equals(profile.endpointType) ? software.amazon.awssdk.core.checksums.ResponseChecksumValidation.WHEN_SUPPORTED : software.amazon.awssdk.core.checksums.ResponseChecksumValidation.WHEN_REQUIRED)
             .httpClientBuilder(httpClient)
@@ -2581,150 +2697,33 @@ public final class Main {
     }
 
     private static void writeBenchmarkState(Map<String, Object> state) throws IOException {
-        Files.writeString(
-                benchmarkStatePath(String.valueOf(state.get("id"))),
-                MAPPER.writeValueAsString(publicBenchmarkState(state)));
+        Map<String, Object> clean = publicBenchmarkState(state);
+        Path path = benchmarkStatePath(String.valueOf(clean.get("id")));
+        MAPPER.writeValue(path.toFile(), clean);
     }
 
-    private static Map<String, Object> materializeBenchmarkState(Map<String, Object> state, BenchmarkRuntime resources, S3Client client) throws IOException {
-        String status = String.valueOf(state.get("status"));
-        if (List.of("paused", "completed", "stopped", "failed").contains(status)) {
-            return state;
+    private static boolean shouldUseChunkedBenchmarkSigning(Map<String, Object> config) {
+        if (Boolean.FALSE.equals(config.get("inMemoryData"))) return true;
+        int maxSize = 0;
+        for (int size : BenchmarkRuntime.parseSizes(config)) {
+            if (size > maxSize) maxSize = size;
         }
-        @SuppressWarnings("unchecked")
-        Map<String, Object> config = (Map<String, Object>) state.get("config");
-        Instant lastUpdated =
-                Instant.parse(
-                        String.valueOf(
-                                state.getOrDefault("lastUpdatedAt", state.get("startedAt"))));
-        Instant now = Instant.now();
-        double activeElapsed = asDouble(state.get("activeElapsedSeconds"))
-            + (double) Duration.between(lastUpdated, now).toMillis() / 1000.0;
-        state.put("activeElapsedSeconds", activeElapsed);
-        state.put("lastUpdatedAt", nowIso());
-        int durationSeconds = Math.max(asInt(config.get("durationSeconds")), 1);
-        int operationCount = Math.max(asInt(config.get("operationCount")), 1);
-        int concurrentThreads = Math.max(asInt(config.get("concurrentThreads")), 1);
-        int processed = asInt(state.get("processedCount"));
-        boolean durationComplete = !"operation-count".equals(String.valueOf(config.get("testMode")))
-            && activeElapsed >= durationSeconds;
-        boolean operationComplete = "operation-count".equals(String.valueOf(config.get("testMode")))
-            && processed >= operationCount;
-        double effectiveElapsed = durationComplete ? durationSeconds : activeElapsed;
-        if (durationComplete) {
-            state.put("activeElapsedSeconds", effectiveElapsed);
-        }
-        if (!state.containsKey("totalRecordCount")) {
-            state.put("processedCount", 0);
-            for (var record : mapList(state.get("history"))) accumulateBenchmarkRecord(state, record);
-        }
-        long batchStarted = System.nanoTime();
-        if (!durationComplete && !operationComplete) {
-            resources.sliceStarted = batchStarted;
-            resources.baseElapsed = activeElapsed;
-            try {
-                while ((System.nanoTime() - batchStarted) / 1_000_000_000.0 < 0.25) {
-                    if ("operation-count".equals(String.valueOf(config.get("testMode")))
-                        && asInt(state.get("processedCount")) >= operationCount) {
-                        break;
-                    }
-                    if (!"operation-count".equals(String.valueOf(config.get("testMode")))
-                            && activeElapsed + (System.nanoTime() - batchStarted) / 1_000_000_000.0
-                                    >= durationSeconds) break;
-                    runBenchmarkBatch(
-                            state,
-                            client,
-                            resources,
-                            concurrentThreads,
-                            "operation-count".equals(String.valueOf(config.get("testMode")))
-                                    ? operationCount - asInt(state.get("processedCount"))
-                                    : Integer.MAX_VALUE);
-                }
-            } catch (Exception error) {
-                SidecarException mapped = mapException(error);
-                state.put("status", "failed");
-                state.put("completedAt", nowIso());
-                appendBenchmarkLog(state, "Benchmark failed: " + mapped.message);
-            }
-        }
-        state.put(
-                "activeElapsedSeconds",
-                activeElapsed + (System.nanoTime() - batchStarted) / 1_000_000_000.0);
-        state.put("lastUpdatedAt", nowIso());
-        if (Boolean.TRUE.equals(config.get("debugMode"))) {
-            emitStructuredLog(
-                    "DEBUG",
-                    "BenchmarkTrace",
-                    "Benchmark status="
-                            + state.get("status")
-                            + " processed="
-                            + state.get("processedCount")
-                            + " elapsedSeconds="
-                            + String.format("%.2f", asDouble(state.get("activeElapsedSeconds"))),
-                    "benchmark");
-        }
-        state.put("resultSummary", benchmarkSummaryFromState(state));
-        state.put("averageLatencyMs", averageBenchmarkLatency(state));
-        state.put("throughputOpsPerSecond", round1(asDouble(state.get("processedCount"))
-                / Math.max(asDouble(state.get("activeElapsedSeconds")), 0.000001)));
-        if ("running".equals(String.valueOf(state.get("status")))) {
-            boolean completed = "operation-count".equals(String.valueOf(config.get("testMode")))
-                ? asInt(state.get("processedCount")) >= operationCount
-                : asDouble(state.get("activeElapsedSeconds")) >= durationSeconds;
-            if (completed) {
-                state.put("status", "completed");
-                state.put("completedAt", nowIso());
-                appendBenchmarkLog(
-                        state,
-                        "Benchmark completed after "
-                                + state.get("processedCount")
-                                + " request(s).");
-            }
-        }
-        resources.flushRecords();
-        if (!"running".equals(state.get("status")) || System.nanoTime() - resources.lastPersistNanos >= 1_000_000_000L) {
-            persistBenchmarkOutputs(state);
-            writeBenchmarkState(state);
-            resources.lastPersistNanos = System.nanoTime();
-        }
-        return state;
+        return maxSize > 16 * 1024 * 1024;
     }
 
-    private static void refreshBenchmarkSnapshot(Map<String, Object> state) {
-        String status = String.valueOf(state.get("status"));
-        if (!List.of("completed", "stopped", "failed").contains(status)) {
-            Instant lastUpdated =
-                    Instant.parse(
-                            String.valueOf(
-                                    state.getOrDefault("lastUpdatedAt", state.get("startedAt"))));
-            Instant now = Instant.now();
-            double activeElapsed = asDouble(state.get("activeElapsedSeconds"))
-                + (double) Duration.between(lastUpdated, now).toMillis() / 1000.0;
-            state.put("activeElapsedSeconds", activeElapsed);
-            state.put("lastUpdatedAt", nowIso());
+    private static String formatSixDigits(int value) {
+        if (value < 0 || value >= 1_000_000) return String.format("%06d", value);
+        char[] digits = new char[6];
+        int rem = value;
+        for (int i = 5; i >= 0; i--) {
+            digits[i] = (char) ('0' + (rem % 10));
+            rem /= 10;
         }
-        state.put("resultSummary", benchmarkSummaryFromState(state));
-        state.put("averageLatencyMs", averageBenchmarkLatency(state));
-        state.put("throughputOpsPerSecond", round1(asDouble(state.get("processedCount"))
-                / Math.max(asDouble(state.get("activeElapsedSeconds")), 0.000001)));
+        return new String(digits);
     }
 
-    private static void appendBenchmarkLog(Map<String, Object> state, String line) {
-        line = SecretHygiene.text(line);
-        List<String> log = new ArrayList<>(stringList(state.get("liveLog")));
-        log.add(line);
-        if (log.size() > 60) {
-            log = log.subList(log.size() - 60, log.size());
-        }
-        state.put("liveLog", log);
-    }
-
-    private static Profile benchmarkProfile(Map<String, Object> state) {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> merged =
-                new LinkedHashMap<>((Map<String, Object>) state.get("profile"));
-        @SuppressWarnings("unchecked")
-        Map<String, Object> config = (Map<String, Object>) state.get("config");
+    private static Profile benchmarkProfile(Map<String, Object> profileMap, Map<String, Object> config) {
+        Map<String, Object> merged = new LinkedHashMap<>(profileMap);
         merged.put("connectTimeoutSeconds", asInt(config.get("connectTimeoutSeconds")));
         merged.put("readTimeoutSeconds", asInt(config.get("readTimeoutSeconds")));
         merged.put("maxAttempts", asInt(config.get("maxAttempts")));
@@ -2875,92 +2874,433 @@ public final class Main {
                         activeCount));
     }
 
-    private static void runBenchmarkBatch(
-            Map<String, Object> state, S3Client client, BenchmarkRuntime resources, int concurrency, int remaining)
-            throws Exception {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> config = (Map<String, Object>) state.get("config");
-        int objectLimit = Math.max(asInt(config.get("objectCount")), 1);
-        int count =
-                Math.min(Math.min(Math.min(Math.max(concurrency, 1), 64), remaining), objectLimit);
-        List<Map<String, Object>> active = mapList(state.get("activeObjects"));
-        List<Map<String, Object>> history = new ArrayList<>((List<Map<String, Object>>) state.get("history"));
-        List<Map<String, Object>> shards = new ArrayList<>();
-        ExecutorService executor = resources.executor;
-        List<Future<?>> futures = new ArrayList<>();
-        try {
-            for (int index = 0; index < count; index++) {
-                Map<String, Object> shard = new LinkedHashMap<>(state);
-                Map<String, Object> localConfig = new LinkedHashMap<>(config);
-                localConfig.put(
-                        "objectCount", objectLimit / count + (index < objectLimit % count ? 1 : 0));
-                // Keep every batch within an operation-count budget, including multi-delete.
-                localConfig.put("concurrentThreads", Math.max(1, remaining / count));
-                shard.put("config", localConfig);
-                shard.put("history", new ArrayList<>());
-                shard.put("liveLog", new ArrayList<>());
-                List<Map<String, Object>> owned = new ArrayList<>();
-                for (int offset = index; offset < active.size(); offset += count)
-                    owned.add(new LinkedHashMap<>(active.get(offset)));
-                shard.put("activeObjects", owned);
-                shard.put("processedCount", asInt(state.get("processedCount")) + index);
-                shard.put("nextObjectIndex", asInt(state.get("nextObjectIndex")) + index);
-                shard.put("nextSizeIndex", asInt(state.get("nextSizeIndex")) + index);
-                shard.put("nextActiveIndex", asInt(state.get("nextActiveIndex")) / count);
-                shards.add(shard);
-                futures.add(
-                        executor.submit(
-                                () -> {
-                                    var counts = new BenchmarkRuntime.Counts();
-                                    BenchmarkRuntime.COUNTS.set(counts);
-                                    try {
-                                        runBenchmarkOperation(shard, client, resources);
-                                        return null;
-                                    } catch (Exception error) {
-                                        if (counts.errors == 0) counts.errors++;
-                                        throw error;
-                                    } finally {
-                                        shard.put("errorCount", counts.errors);
-                                        shard.put("retryCount", counts.retries);
-                                        BenchmarkRuntime.COUNTS.remove();
-                                    }
-                                }));
-            }
-            Exception failure = null;
-            for (var future : futures)
+    private static void runWriteOnlyBenchmark(
+            BenchmarkRuntime.Session session,
+            S3Client client,
+            BenchmarkRuntime resources,
+            String generation) throws InterruptedException, IOException {
+        int activeWorkers = Math.max(1, Math.min(resources.workers, session.objectLimit));
+        java.util.concurrent.CountDownLatch workersDone = new java.util.concurrent.CountDownLatch(activeWorkers);
+        for (int w = 0; w < activeWorkers; w++) {
+            resources.executor.execute(() -> {
+                var counts = new BenchmarkRuntime.Counts();
+                BenchmarkRuntime.COUNTS.set(counts);
                 try {
-                    future.get();
-                } catch (ExecutionException error) {
-                    if (failure == null)
-                        failure = error.getCause() instanceof Exception e ? e : error;
+                    while (true) {
+                        String key;
+                        int sizeBytes;
+                        boolean isNewKey;
+                        synchronized (session.lock) {
+                            while (true) {
+                                if (session.pauseRequested || session.stopRequested || session.failed
+                                        || !"running".equals(session.status)
+                                        || !generation.equals(session.workerGeneration)) {
+                                    return;
+                                }
+                                if (session.operationCountMode) {
+                                    if (session.dispatchedOps >= session.operationCount) return;
+                                } else if (session.currentElapsedSeconds() >= session.durationSeconds) {
+                                    return;
+                                }
+                                sizeBytes = session.sizes.get(session.nextSizeIndex % session.sizes.size());
+                                if (session.activeObjects.size() + session.inFlightNewKeys < session.objectLimit) {
+                                    int objIdx = session.nextObjectIndex;
+                                    key = session.benchmarkPrefix + "obj-"
+                                            + formatSixDigits(objIdx) + "-" + sizeBytes + ".bin";
+                                    session.nextObjectIndex = objIdx + 1;
+                                    session.nextSizeIndex++;
+                                    session.dispatchedOps++;
+                                    session.inFlightNewKeys++;
+                                    session.inFlightKeys.add(key);
+                                    isNewKey = true;
+                                    break;
+                                }
+                                int activeSize = session.activeObjects.size();
+                                String chosen = null;
+                                int chosenOffset = 0;
+                                if (activeSize > 0) {
+                                    int base = session.nextActiveIndex;
+                                    for (int offset = 0; offset < activeSize; offset++) {
+                                        String candidate = session.activeObjects.get((base + offset) % activeSize).key;
+                                        if (!session.inFlightKeys.contains(candidate)) {
+                                            chosen = candidate;
+                                            chosenOffset = offset;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if (chosen != null) {
+                                    key = chosen;
+                                    session.nextActiveIndex += chosenOffset + 1;
+                                    session.nextSizeIndex++;
+                                    session.dispatchedOps++;
+                                    session.inFlightKeys.add(key);
+                                    isNewKey = false;
+                                    break;
+                                }
+                                try {
+                                    session.lock.wait(10);
+                                } catch (InterruptedException interrupted) {
+                                    Thread.currentThread().interrupt();
+                                    return;
+                                }
+                            }
+                        }
+
+                        counts.retries = 0;
+                        counts.errors = 0;
+                        long started = System.nanoTime();
+                        try {
+                            try (var payload = resources.payload(session.id, key, sizeBytes, session.randomData)) {
+                                client.putObject(
+                                        PutObjectRequest.builder().bucket(session.bucketName).key(key).build(),
+                                        payload.body());
+                            }
+                            long finished = System.nanoTime();
+                            double roundedLatency = round1((finished - started) / 1_000_000.0);
+                            long nowMs = System.currentTimeMillis();
+                            synchronized (session.lock) {
+                                session.inFlightKeys.remove(key);
+                                if (isNewKey) session.inFlightNewKeys--;
+                                session.upsertActive(key, sizeBytes);
+                                double elapsedMs = session.nextMonotonicElapsedMs(finished);
+                                int second = Math.max(1, ((int) (elapsedMs / 1000.0)) + 1);
+                                var rec = new BenchmarkRuntime.OpRecord(
+                                        nowMs, elapsedMs, second, "PUT", key, sizeBytes,
+                                        roundedLatency, sizeBytes, "not_used", null,
+                                        session.checksumAlgorithm, 1);
+                                session.record(rec);
+                                session.retryCount += counts.retries;
+                                session.errorCount += counts.errors;
+                                session.cacheBytes = resources.cacheBytes();
+                                resources.writeCsvRecord(session.csvOutputPath, rec);
+                                if (!session.reducedLogging) {
+                                    session.appendLog("PUT " + key + " completed in " + roundedLatency + " ms.");
+                                }
+                                session.lock.notifyAll();
+                            }
+                        } catch (Exception error) {
+                            if (counts.errors == 0) counts.errors++;
+                            synchronized (session.lock) {
+                                session.inFlightKeys.remove(key);
+                                if (isNewKey) session.inFlightNewKeys--;
+                                session.retryCount += counts.retries;
+                                session.errorCount += counts.errors;
+                                session.failed = true;
+                                if (session.failure == null) session.failure = error;
+                                session.lock.notifyAll();
+                            }
+                            return;
+                        }
+                    }
+                } finally {
+                    BenchmarkRuntime.COUNTS.remove();
+                    workersDone.countDown();
                 }
-            List<Map<String, Object>> nextActive = new ArrayList<>();
-            List<Map<String, Object>> completedRecords = new ArrayList<>();
-            for (var shard : shards) {
-                nextActive.addAll(mapList(shard.get("activeObjects")));
-                var records = mapList(shard.get("history"));
-                completedRecords.addAll(records);
-                for (var record : records) accumulateBenchmarkRecord(state, record);
-                state.put("errorCount", asLong(state.get("errorCount")) + asLong(shard.get("errorCount")));
-                state.put("retryCount", asLong(state.get("retryCount")) + asLong(shard.get("retryCount")));
-                for (String line : stringList(shard.get("liveLog")))
-                    appendBenchmarkLog(state, line);
-            }
-            state.put("activeObjects", nextActive);
-            completedRecords.sort(java.util.Comparator.comparingDouble(r -> asDouble(r.get("elapsedMs"))));
-            appendBenchmarkCsv(state, completedRecords, resources);
-            history.addAll(completedRecords);
-            if (history.size() > BenchmarkRuntime.HISTORY_LIMIT)
-                history = new ArrayList<>(history.subList(history.size() - BenchmarkRuntime.HISTORY_LIMIT, history.size()));
-            state.put("history", history);
-            state.put("cacheBytes", resources.cacheBytes());
-            state.put("nextObjectIndex", asInt(state.get("nextObjectIndex")) + count);
-            state.put("nextSizeIndex", asInt(state.get("nextSizeIndex")) + count);
-            state.put("nextActiveIndex", asInt(state.get("nextActiveIndex")) + count);
-            if (failure != null) throw failure;
-        } finally {
-            // The owning worker closes its executor after all batches have stopped.
+            });
         }
+
+        while (!workersDone.await(1, TimeUnit.SECONDS)) {
+            BenchmarkRuntime.Snapshot periodicSnap;
+            synchronized (session.lock) {
+                if (session.pauseRequested || session.stopRequested || session.failed
+                        || !"running".equals(session.status)
+                        || !generation.equals(session.workerGeneration)) {
+                    break;
+                }
+                resources.flushRecords();
+                periodicSnap = session.captureSnapshot();
+            }
+            persistBenchmarkSnapshot(periodicSnap, false);
+        }
+        workersDone.await();
+    }
+
+    private record MixedTask(String operation, String key, int sizeBytes, List<String> deleteKeys) {}
+
+    private static final class MixedOutcome {
+        BenchmarkRuntime.OpRecord record;
+        String upsertedKey;
+        int upsertedSize;
+        final Set<String> removedKeys = new LinkedHashSet<>();
+        final List<String> logs = new ArrayList<>();
+        long retries;
+        long errors;
+        Exception failure;
+    }
+
+    private static void runMixedBenchmark(
+            BenchmarkRuntime.Session session,
+            S3Client client,
+            BenchmarkRuntime resources,
+            String generation) throws Exception {
+        long lastPersistNanos = System.nanoTime();
+        while (true) {
+            List<MixedTask> batch = new ArrayList<>();
+            synchronized (session.lock) {
+                if (session.pauseRequested || session.stopRequested || session.failed
+                        || !"running".equals(session.status)
+                        || !generation.equals(session.workerGeneration)) {
+                    return;
+                }
+                long remaining;
+                if (session.operationCountMode) {
+                    remaining = session.operationCount - session.processedCount;
+                    if (remaining <= 0) return;
+                } else {
+                    if (session.currentElapsedSeconds() >= session.durationSeconds) return;
+                    remaining = Long.MAX_VALUE;
+                }
+                int maxBatch = (int) Math.min(Math.min(resources.workers, session.objectLimit), remaining);
+                Set<String> reserved = new HashSet<>();
+                int plannedNew = 0;
+                long plannedOps = 0;
+                for (int slot = 0; slot < maxBatch && plannedOps < remaining; slot++) {
+                    String op = benchmarkOperation(session.config, (int) (session.processedCount + plannedOps));
+                    int activeSize = session.activeObjects.size();
+                    if ((Objects.equals(op, "GET") || Objects.equals(op, "DELETE")) && activeSize == 0) {
+                        op = "PUT";
+                    }
+                    int sizeBytes = session.sizes.get(session.nextSizeIndex % session.sizes.size());
+                    if ("PUT".equals(op)) {
+                        String key;
+                        if (activeSize + plannedNew < session.objectLimit) {
+                            key = session.benchmarkPrefix + "obj-"
+                                    + formatSixDigits(session.nextObjectIndex++) + "-" + sizeBytes + ".bin";
+                            plannedNew++;
+                        } else {
+                            key = pickUnreservedActive(session, reserved);
+                            if (key == null) break;
+                        }
+                        session.nextSizeIndex++;
+                        reserved.add(key);
+                        batch.add(new MixedTask("PUT", key, sizeBytes, List.of()));
+                        plannedOps++;
+                    } else if ("GET".equals(op)) {
+                        BenchmarkRuntime.ActiveEntry entry = pickUnreservedActiveEntry(session, reserved);
+                        if (entry == null) break;
+                        session.nextSizeIndex++;
+                        reserved.add(entry.key);
+                        batch.add(new MixedTask("GET", entry.key, entry.sizeBytes, List.of()));
+                        plannedOps++;
+                    } else {
+                        int budget = remaining == Long.MAX_VALUE
+                                ? activeSize
+                                : (int) Math.min(activeSize, remaining - plannedOps);
+                        int deleteCount = Math.min(benchmarkDeleteBatchSize(session.config, activeSize), budget);
+                        List<String> keys = new ArrayList<>(deleteCount);
+                        int firstSize = 0;
+                        for (int i = 0; i < deleteCount; i++) {
+                            BenchmarkRuntime.ActiveEntry entry = pickUnreservedActiveEntry(session, reserved);
+                            if (entry == null) break;
+                            if (keys.isEmpty()) firstSize = entry.sizeBytes;
+                            reserved.add(entry.key);
+                            keys.add(entry.key);
+                        }
+                        if (keys.isEmpty()) break;
+                        session.nextSizeIndex++;
+                        batch.add(new MixedTask("DELETE", keys.getFirst(), firstSize, keys));
+                        plannedOps += keys.size();
+                    }
+                }
+                if (batch.isEmpty()) return;
+            }
+
+            List<Future<MixedOutcome>> futures = new ArrayList<>(batch.size());
+            for (MixedTask task : batch) {
+                futures.add(resources.executor.submit(() -> executeMixedTask(session, client, resources, task)));
+            }
+            List<MixedOutcome> outcomes = new ArrayList<>(futures.size());
+            for (Future<MixedOutcome> f : futures) {
+                outcomes.add(f.get());
+            }
+            outcomes.sort(Comparator.comparingDouble(o -> o.record == null ? Double.MAX_VALUE : o.record.elapsedMs()));
+
+            BenchmarkRuntime.Snapshot periodicSnap = null;
+            synchronized (session.lock) {
+                for (MixedOutcome o : outcomes) {
+                    session.retryCount += o.retries;
+                    session.errorCount += o.errors;
+                    for (String line : o.logs) session.appendLog(line);
+                    if (!o.removedKeys.isEmpty()) session.removeActiveKeys(o.removedKeys);
+                    if (o.upsertedKey != null) session.upsertActive(o.upsertedKey, o.upsertedSize);
+                    if (o.record != null) {
+                        session.record(o.record);
+                        resources.writeCsvRecord(session.csvOutputPath, o.record);
+                    }
+                    if (o.failure != null && !session.failed) {
+                        session.failed = true;
+                        session.failure = o.failure;
+                    }
+                }
+                session.cacheBytes = resources.cacheBytes();
+                session.dispatchedOps = session.processedCount;
+                if (session.failed) return;
+                long nowNanos = System.nanoTime();
+                if (nowNanos - lastPersistNanos >= 1_000_000_000L) {
+                    resources.flushRecords();
+                    periodicSnap = session.captureSnapshot();
+                    lastPersistNanos = nowNanos;
+                }
+            }
+            if (periodicSnap != null) {
+                persistBenchmarkSnapshot(periodicSnap, false);
+            }
+        }
+    }
+
+    private static String pickUnreservedActive(BenchmarkRuntime.Session session, Set<String> reserved) {
+        BenchmarkRuntime.ActiveEntry entry = pickUnreservedActiveEntry(session, reserved);
+        return entry == null ? null : entry.key;
+    }
+
+    private static BenchmarkRuntime.ActiveEntry pickUnreservedActiveEntry(
+            BenchmarkRuntime.Session session, Set<String> reserved) {
+        int activeSize = session.activeObjects.size();
+        if (activeSize == 0) return null;
+        int base = session.nextActiveIndex;
+        for (int offset = 0; offset < activeSize; offset++) {
+            BenchmarkRuntime.ActiveEntry candidate = session.activeObjects.get((base + offset) % activeSize);
+            if (!reserved.contains(candidate.key)) {
+                session.nextActiveIndex = base + offset + 1;
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static MixedOutcome executeMixedTask(
+            BenchmarkRuntime.Session session,
+            S3Client client,
+            BenchmarkRuntime resources,
+            MixedTask task) {
+        MixedOutcome out = new MixedOutcome();
+        var counts = new BenchmarkRuntime.Counts();
+        BenchmarkRuntime.COUNTS.set(counts);
+        try {
+            long started = System.nanoTime();
+            String operation = task.operation;
+            String key = task.key;
+            int sizeBytes = task.sizeBytes;
+            int bytesTransferred = 0;
+            String checksumState = "not_used";
+            String actualChecksum = null;
+            int opCount = 1;
+
+            if ("PUT".equals(operation)) {
+                try (var payload = resources.payload(session.id, key, sizeBytes, session.randomData)) {
+                    client.putObject(
+                            PutObjectRequest.builder().bucket(session.bucketName).key(key).build(),
+                            payload.body());
+                }
+                out.upsertedKey = key;
+                out.upsertedSize = sizeBytes;
+                bytesTransferred = sizeBytes;
+            } else if ("GET".equals(operation)) {
+                try (ResponseInputStream<?> stream = client.getObject(
+                        GetObjectRequest.builder().bucket(session.bucketName).key(key).build())) {
+                    var consumed = BenchmarkRuntime.consume(
+                            stream, session.id, key, sizeBytes, session.randomData,
+                            session.validateChecksum, session.checksumAlgorithm);
+                    bytesTransferred = Math.toIntExact(consumed.bytes());
+                    actualChecksum = consumed.checksum();
+                    checksumState = session.validateChecksum
+                            ? (consumed.valid() ? "validated_success" : "validated_failure")
+                            : "not_used";
+                } catch (Exception error) {
+                    if (isMissingBenchmarkKey(error)) {
+                        out.removedKeys.add(key);
+                        out.logs.add("Skipped missing benchmark object " + key + "; rotating to the next object.");
+                        return out;
+                    }
+                    throw error;
+                }
+            } else {
+                if ("multi-object-post".equals(benchmarkDeleteMode(session.config)) && task.deleteKeys.size() > 1) {
+                    var output = client.deleteObjects(DeleteObjectsRequest.builder()
+                            .bucket(session.bucketName)
+                            .delete(Delete.builder()
+                                    .objects(task.deleteKeys.stream()
+                                            .map(item -> ObjectIdentifier.builder().key(item).build()).toList())
+                                    .quiet(false)
+                                    .build())
+                            .build());
+                    LinkedHashSet<String> deletedKeys = new LinkedHashSet<>();
+                    output.deleted().forEach(item -> {
+                        String target = blankToDefault(item.key(), "");
+                        if (!target.isEmpty()) deletedKeys.add(target);
+                    });
+                    LinkedHashSet<String> missingKeys = new LinkedHashSet<>();
+                    List<String> fatalErrors = new ArrayList<>();
+                    output.errors().forEach(item -> {
+                        String target = blankToDefault(item.key(), "");
+                        String code = blankToDefault(item.code(), "").toLowerCase();
+                        String message = blankToDefault(item.message(), "");
+                        if (List.of("nosuchkey", "notfound", "404").contains(code)
+                                || message.toLowerCase().contains("does not exist")) {
+                            if (!target.isEmpty()) missingKeys.add(target);
+                            return;
+                        }
+                        fatalErrors.add((target.isEmpty() ? "(unknown)" : target) + ": "
+                                + (message.isEmpty() ? blankToDefault(item.code(), "delete error") : message));
+                    });
+                    if (!fatalErrors.isEmpty()) {
+                        throw new SidecarException("delete_failed", String.join("; ", fatalErrors));
+                    }
+                    if (!missingKeys.isEmpty()) {
+                        out.logs.add("Skipped " + missingKeys.size() + " missing benchmark object(s) during multi-delete POST.");
+                    }
+                    out.removedKeys.addAll(deletedKeys);
+                    out.removedKeys.addAll(missingKeys);
+                    opCount = deletedKeys.size();
+                    if (opCount == 0) return out;
+                    key = task.deleteKeys.stream().filter(deletedKeys::contains).findFirst()
+                            .orElseGet(() -> deletedKeys.iterator().next());
+                    if (opCount > 1) key = key + " (+" + (opCount - 1) + " more)";
+                    sizeBytes = 0;
+                } else {
+                    try {
+                        client.deleteObject(DeleteObjectRequest.builder()
+                                .bucket(session.bucketName).key(key).build());
+                        out.removedKeys.add(key);
+                    } catch (Exception error) {
+                        if (isMissingBenchmarkKey(error)) {
+                            out.removedKeys.add(key);
+                            out.logs.add("Skipped missing benchmark object " + key + "; rotating to the next object.");
+                            return out;
+                        }
+                        throw error;
+                    }
+                }
+            }
+
+            long finished = System.nanoTime();
+            double roundedLatency = round1((finished - started) / 1_000_000.0);
+            double elapsedMs;
+            synchronized (session.lock) {
+                elapsedMs = session.nextMonotonicElapsedMs(finished);
+            }
+            int second = Math.max(1, ((int) (elapsedMs / 1000.0)) + 1);
+            out.record = new BenchmarkRuntime.OpRecord(
+                    System.currentTimeMillis(), elapsedMs, second, operation, key, sizeBytes,
+                    roundedLatency, bytesTransferred, checksumState, actualChecksum,
+                    session.checksumAlgorithm, opCount);
+            if (!session.reducedLogging) {
+                if ("DELETE".equals(operation) && opCount > 1) {
+                    out.logs.add("DELETE POST removed " + opCount + " object(s) in " + roundedLatency + " ms.");
+                } else {
+                    out.logs.add(operation + " " + key + " completed in " + roundedLatency + " ms.");
+                }
+            }
+        } catch (Exception error) {
+            if (counts.errors == 0) counts.errors++;
+            out.failure = error;
+        } finally {
+            out.retries = counts.retries;
+            out.errors = counts.errors;
+            BenchmarkRuntime.COUNTS.remove();
+        }
+        return out;
     }
 
     private static String benchmarkOperation(Map<String, Object> config, int index) {
@@ -2985,257 +3325,6 @@ public final class Main {
         return "PUT";
     }
 
-    private static void runBenchmarkOperation(Map<String, Object> state, S3Client client, BenchmarkRuntime resources) throws IOException {
-        @SuppressWarnings("unchecked")
-        Map<String, Object> config = (Map<String, Object>) state.get("config");
-        List<Map<String, Object>> activeObjects = mapList(state.get("activeObjects"));
-        List<Map<String, Object>> history = mapList(state.get("history"));
-        String operation = benchmarkOperation(config, asInt(state.get("processedCount")));
-        if ((Objects.equals(operation, "GET") || Objects.equals(operation, "DELETE"))
-                && activeObjects.isEmpty()) {
-            operation = "PUT";
-        }
-        List<Integer> sizes = benchmarkSizes(config);
-        int nextSizeIndex = asInt(state.get("nextSizeIndex"));
-        int sizeBytes = sizes.get(nextSizeIndex % sizes.size());
-        state.put("nextSizeIndex", nextSizeIndex + 1);
-        int objectLimit = Math.max(asInt(config.get("objectCount")), 1);
-        String key;
-        int bytesTransferred;
-        String checksumState;
-        String actualChecksum = null;
-        String checksumAlgorithm = String.valueOf(config.getOrDefault("checksumAlgorithm", "sha256"));
-        double latencyMs;
-        int operationCount;
-        while (true) {
-            int nextActiveIndex = asInt(state.get("nextActiveIndex"));
-            long started = System.nanoTime();
-            if (Objects.equals(operation, "PUT")) {
-                if (activeObjects.size() >= objectLimit && !activeObjects.isEmpty()) {
-                    key =
-                            String.valueOf(
-                                    activeObjects
-                                            .get(nextActiveIndex % activeObjects.size())
-                                            .get("key"));
-                    state.put("nextActiveIndex", nextActiveIndex + 1);
-                } else {
-                    int nextObjectIndex = asInt(state.get("nextObjectIndex"));
-                    key = String.valueOf(state.get("benchmarkPrefix")) + "obj-"
-                        + String.format("%06d", nextObjectIndex) + "-" + sizeBytes + ".bin";
-                    state.put("nextObjectIndex", nextObjectIndex + 1);
-                }
-                try (var payload = resources.payload(String.valueOf(state.get("id")), key,
-                        sizeBytes, Boolean.TRUE.equals(config.getOrDefault("randomData", Boolean.TRUE)))) {
-                    client.putObject(PutObjectRequest.builder()
-                            .bucket(String.valueOf(config.get("bucketName"))).key(key).build(), payload.body());
-                }
-                boolean updated = false;
-                for (Map<String, Object> entry : activeObjects) {
-                    if (Objects.equals(String.valueOf(entry.get("key")), key)) {
-                        entry.put("sizeBytes", sizeBytes);
-                        updated = true;
-                    }
-                }
-                if (!updated) {
-                    activeObjects.add(orderedMap("key", key, "sizeBytes", sizeBytes));
-                }
-                bytesTransferred = sizeBytes;
-                checksumState = "not_used";
-                latencyMs = (System.nanoTime() - started) / 1_000_000.0;
-                operationCount = 1;
-                break;
-            }
-            if (Objects.equals(operation, "GET")) {
-                Map<String, Object> target = activeObjects.get(nextActiveIndex % activeObjects.size());
-                key = String.valueOf(target.get("key"));
-                sizeBytes = asInt(target.get("sizeBytes"));
-                state.put("nextActiveIndex", nextActiveIndex + 1);
-                try (ResponseInputStream<?> stream = client.getObject(GetObjectRequest.builder()
-                    .bucket(String.valueOf(config.get("bucketName")))
-                    .key(key)
-                    .build())) {
-                    boolean validate = Boolean.TRUE.equals(config.getOrDefault("validateChecksum", Boolean.TRUE));
-                    var consumed = BenchmarkRuntime.consume(stream, String.valueOf(state.get("id")), key,
-                            sizeBytes, Boolean.TRUE.equals(config.getOrDefault("randomData", Boolean.TRUE)), validate, checksumAlgorithm);
-                    bytesTransferred = Math.toIntExact(consumed.bytes());
-                    actualChecksum = consumed.checksum();
-                    checksumState = validate ? (consumed.valid() ? "validated_success" : "validated_failure") : "not_used";
-                    latencyMs = (System.nanoTime() - started) / 1_000_000.0;
-                    operationCount = 1;
-                    break;
-                } catch (Exception error) {
-                    if (isMissingBenchmarkKey(error)) {
-                        final String missingKey = key;
-                        activeObjects.removeIf(
-                                entry ->
-                                        Objects.equals(
-                                                String.valueOf(entry.get("key")), missingKey));
-                        state.put("activeObjects", activeObjects);
-                        appendBenchmarkLog(
-                                state,
-                                "Skipped missing benchmark object "
-                                        + key
-                                        + "; rotating to the next object.");
-                        if (activeObjects.isEmpty()) {
-                            operation = "PUT";
-                        }
-                        continue;
-                    }
-                    throw error;
-                }
-            }
-            int deleteBatchSize = benchmarkDeleteBatchSize(config, activeObjects.size());
-            List<Map<String, Object>> selectedBatch = new ArrayList<>();
-            List<String> selectedKeys = new ArrayList<>();
-            for (int offset = 0; offset < deleteBatchSize; offset += 1) {
-                Map<String, Object> selected = activeObjects.get((nextActiveIndex + offset) % activeObjects.size());
-                selectedBatch.add(selected);
-                selectedKeys.add(String.valueOf(selected.get("key")));
-            }
-            state.put("nextActiveIndex", nextActiveIndex + deleteBatchSize);
-            if (Objects.equals(benchmarkDeleteMode(config), "multi-object-post")
-                    && selectedKeys.size() > 1) {
-                var output = client.deleteObjects(DeleteObjectsRequest.builder()
-                    .bucket(String.valueOf(config.get("bucketName")))
-                    .delete(Delete.builder()
-                        .objects(selectedKeys.stream().map(item -> ObjectIdentifier.builder().key(item).build()).toList())
-                        .quiet(false)
-                        .build())
-                    .build());
-                LinkedHashSet<String> deletedKeys = new LinkedHashSet<>();
-                output.deleted().forEach(item -> {
-                    String target = blankToDefault(item.key(), "");
-                    if (!target.isEmpty()) {
-                        deletedKeys.add(target);
-                    }
-                });
-                LinkedHashSet<String> missingKeys = new LinkedHashSet<>();
-                List<String> fatalErrors = new ArrayList<>();
-                output.errors()
-                        .forEach(
-                                item -> {
-                                    String target = blankToDefault(item.key(), "");
-                                    String code = blankToDefault(item.code(), "").toLowerCase();
-                                    String message = blankToDefault(item.message(), "");
-                                    if (List.of("nosuchkey", "notfound", "404").contains(code)
-                                            || message.toLowerCase().contains("does not exist")) {
-                                        if (!target.isEmpty()) {
-                                            missingKeys.add(target);
-                                        }
-                                        return;
-                                    }
-                                    fatalErrors.add(
-                                            (target.isEmpty() ? "(unknown)" : target)
-                                                    + ": "
-                                                    + (message.isEmpty()
-                                                            ? blankToDefault(
-                                                                    item.code(), "delete error")
-                                                            : message));
-                                });
-                if (!fatalErrors.isEmpty()) {
-                    throw new SidecarException("delete_failed", String.join("; ", fatalErrors));
-                }
-                if (!missingKeys.isEmpty()) {
-                    appendBenchmarkLog(
-                            state,
-                            "Skipped "
-                                    + missingKeys.size()
-                                    + " missing benchmark object(s) during multi-delete POST.");
-                }
-                activeObjects.removeIf(entry ->
-                    deletedKeys.contains(String.valueOf(entry.get("key")))
-                        || missingKeys.contains(String.valueOf(entry.get("key")))
-                );
-                operationCount = deletedKeys.size();
-                if (operationCount == 0) {
-                    state.put("activeObjects", activeObjects);
-                    if (activeObjects.isEmpty()) {
-                        operation = "PUT";
-                    }
-                    continue;
-                }
-                key = selectedKeys.stream()
-                    .filter(deletedKeys::contains)
-                    .findFirst()
-                    .orElseGet(() -> deletedKeys.iterator().next());
-                if (operationCount > 1) {
-                    key = key + " (+" + (operationCount - 1) + " more)";
-                }
-                sizeBytes = 0;
-                bytesTransferred = 0;
-                checksumState = "not_used";
-                latencyMs = (System.nanoTime() - started) / 1_000_000.0;
-                break;
-            }
-            Map<String, Object> target = selectedBatch.get(0);
-            key = String.valueOf(target.get("key"));
-            sizeBytes = asInt(target.get("sizeBytes"));
-            try {
-                client.deleteObject(DeleteObjectRequest.builder()
-                    .bucket(String.valueOf(config.get("bucketName")))
-                    .key(key)
-                    .build());
-                final String deletedKey = key;
-                activeObjects.removeIf(
-                        entry -> Objects.equals(String.valueOf(entry.get("key")), deletedKey));
-                bytesTransferred = 0;
-                checksumState = "not_used";
-                latencyMs = (System.nanoTime() - started) / 1_000_000.0;
-                operationCount = 1;
-                break;
-            } catch (Exception error) {
-                if (isMissingBenchmarkKey(error)) {
-                    final String missingKey = key;
-                    activeObjects.removeIf(
-                            entry -> Objects.equals(String.valueOf(entry.get("key")), missingKey));
-                    state.put("activeObjects", activeObjects);
-                    appendBenchmarkLog(
-                            state,
-                            "Skipped missing benchmark object "
-                                    + key
-                                    + "; rotating to the next object.");
-                    if (activeObjects.isEmpty()) {
-                        operation = "PUT";
-                    }
-                    continue;
-                }
-                throw error;
-            }
-        }
-        double completedElapsedMs = (resources.baseElapsed + (System.nanoTime() - resources.sliceStarted) / 1_000_000_000.0) * 1000.0;
-        history.add(orderedMap(
-            "timestamp", nowIso(),
-            "elapsedMs", completedElapsedMs,
-            "second", ((int) (completedElapsedMs / 1000.0)) + 1,
-            "operation", operation,
-            "key", key,
-            "sizeBytes", sizeBytes,
-            "latencyMs", round1(latencyMs),
-            "bytesTransferred", bytesTransferred,
-            "success", true,
-            "checksumState", checksumState,
-            "checksum", actualChecksum,
-            "checksumAlgorithm", checksumAlgorithm,
-            "operationCount", operationCount
-        ));
-        state.put("history", history);
-        state.put("activeObjects", activeObjects);
-        state.put("processedCount", history.stream().mapToInt(Main::benchmarkOperationCount).sum());
-        if (Boolean.TRUE.equals(config.get("reducedLogging"))) return;
-        if (Objects.equals(operation, "DELETE") && operationCount > 1) {
-            appendBenchmarkLog(
-                    state,
-                    "DELETE POST removed "
-                            + operationCount
-                            + " object(s) in "
-                            + round1(latencyMs)
-                            + " ms.");
-        } else {
-            appendBenchmarkLog(
-                    state, operation + " " + key + " completed in " + round1(latencyMs) + " ms.");
-        }
-    }
-
     private static long asLong(Object value) { return value instanceof Number n ? n.longValue() : 0; }
 
     private static void validateBenchmarkConfig(JsonNode config) {
@@ -3250,247 +3339,64 @@ public final class Main {
                 throw new SidecarException("invalid_config", "Benchmark object sizes must be 1 byte–512 MiB.");
     }
 
-    private static void accumulateBenchmarkRecord(Map<String, Object> state, Map<String, Object> record) {
-        long count = benchmarkOperationCount(record);
-        state.put("processedCount", asLong(state.get("processedCount")) + count);
-        state.put("totalRecordCount", asLong(state.get("totalRecordCount")) + 1);
-        state.put("totalBytes", asLong(state.get("totalBytes")) + asLong(record.get("bytesTransferred")));
-        state.put("totalLatencyMs", asDouble(state.get("totalLatencyMs")) + asDouble(record.get("latencyMs")));
-        for (var pair : List.of(Map.entry("totalOperationsByType", "operation"), Map.entry("totalChecksumStats", "checksumState"))) {
-            var values = (Map<String, Object>) state.computeIfAbsent(pair.getKey(), ignored -> new LinkedHashMap<>());
-            String key = String.valueOf(record.get(pair.getValue()));
-            values.put(key, asLong(values.get(key)) + count);
-        }
-        var windows = (Map<String, Object>) state.computeIfAbsent("throughputWindows", ignored -> new LinkedHashMap<>());
-        String second = String.valueOf(record.get("second"));
-        var window = (Map<String, Object>) windows.computeIfAbsent(second, ignored -> new LinkedHashMap<>());
-        window.put("operationsCount", asLong(window.get("operationsCount")) + count);
-        window.put("bytes", asLong(window.get("bytes")) + asLong(record.get("bytesTransferred")));
-        window.put("latencyMs", asDouble(window.get("latencyMs")) + asDouble(record.get("latencyMs")));
-        window.put("records", asLong(window.get("records")) + 1);
-        var operations = (Map<String, Object>) window.computeIfAbsent("operations", ignored -> new LinkedHashMap<>());
-        String operation = String.valueOf(record.get("operation"));
-        operations.put(operation, asLong(operations.get(operation)) + count);
-        if (windows.size() > 3600) windows.remove(windows.keySet().stream().min(java.util.Comparator.comparingInt(Integer::parseInt)).orElseThrow());
-        if ("validated_failure".equals(record.get("checksumState")))
-            state.put("errorCount", asLong(state.get("errorCount")) + 1);
-    }
-
-    private static void appendBenchmarkCsv(Map<String, Object> state, List<Map<String, Object>> records, BenchmarkRuntime resources) throws IOException {
-        var config = (Map<String, Object>) state.get("config");
-        Path path = Path.of(String.valueOf(config.get("csvOutputPath")));
-        var output = resources.csv(path);
-        {
-            for (var record : records) {
-                String key = "\"" + String.valueOf(record.get("key")).replace("\"", "\"\"") + "\"";
-                output.write(record.get("second") + "," + record.get("operation") + "," + benchmarkOperationCount(record)
-                        + "," + record.get("latencyMs") + "," + record.get("sizeBytes") + "," + record.get("bytesTransferred")
-                        + ",true," + record.get("checksumState") + "," + key + "," + record.get("elapsedMs") + "\n");
-            }
-        }
-    }
-
-    private static Map<String, Object> benchmarkSummaryFromState(Map<String, Object> state) {
-        List<Map<String, Object>> history = mapList(state.get("history"));
-        Map<String, Object> operationsByType = new LinkedHashMap<>();
-        Map<String, Object> checksumStats =
-                orderedMap("validated_success", 0, "validated_failure", 0, "not_used", 0);
-        Map<Integer, List<Map<String, Object>>> windows = new java.util.TreeMap<>();
-        Map<Integer, List<Double>> sizeLatency = new java.util.TreeMap<>();
-        List<Double> latencies = new ArrayList<>();
-        for (Map<String, Object> record : history) {
-            String operation = String.valueOf(record.getOrDefault("operation", ""));
-            int operationCount = benchmarkOperationCount(record);
-            operationsByType.put(operation, asInt(operationsByType.get(operation)) + operationCount);
-            String checksumState = String.valueOf(record.getOrDefault("checksumState", "not_used"));
-            checksumStats.put(checksumState, asInt(checksumStats.get(checksumState)) + operationCount);
-            double latency = asDouble(record.get("latencyMs"));
-            latencies.add(latency);
-            int second = Math.max(asInt(record.get("second")), 1);
-            windows.computeIfAbsent(second, ignored -> new ArrayList<>()).add(record);
-            int sizeBytes = asInt(record.get("sizeBytes"));
-            if (sizeBytes > 0) {
-                sizeLatency.computeIfAbsent(sizeBytes, ignored -> new ArrayList<>()).add(latency);
-            }
-        }
-        List<Map<String, Object>> throughputSeries = new ArrayList<>();
-        double averageOps = 0;
-        double averageBytes = 0;
-        int peakOps = 0;
-        long peakBytes = 0;
-        var exactWindows = (Map<String, Object>) state.getOrDefault("throughputWindows", Map.of());
-        int lastSecond = Math.max(1, (int) Math.ceil(asDouble(state.get("activeElapsedSeconds"))));
-        for (String second : exactWindows.keySet()) lastSecond = Math.max(lastSecond, Integer.parseInt(second));
-        for (int second = Math.max(1, lastSecond - 3599); second <= lastSecond; second++)
-            windows.computeIfAbsent(second, ignored -> new ArrayList<>());
-        for (Map.Entry<Integer, List<Map<String, Object>>> entry : windows.entrySet()) {
-            Map<String, Object> windowOperations = new LinkedHashMap<>();
-            List<Double> windowLatencies = new ArrayList<>();
-            long bytesPerSecond = 0;
-            int opsPerSecond = 0;
-            for (Map<String, Object> record : entry.getValue()) {
-                String operation = String.valueOf(record.getOrDefault("operation", ""));
-                int operationCount = benchmarkOperationCount(record);
-                windowOperations.put(operation, asInt(windowOperations.get(operation)) + operationCount);
-                windowLatencies.add(asDouble(record.get("latencyMs")));
-                bytesPerSecond += asLong(record.get("bytesTransferred"));
-                opsPerSecond += operationCount;
-            }
-            var exact = (Map<String, Object>) exactWindows.get(String.valueOf(entry.getKey()));
-            if (exact != null) {
-                opsPerSecond = asInt(exact.get("operationsCount"));
-                bytesPerSecond = asLong(exact.get("bytes"));
-                windowOperations = (Map<String, Object>) exact.get("operations");
-            }
-            averageOps += opsPerSecond;
-            averageBytes += bytesPerSecond;
-            peakOps = Math.max(peakOps, opsPerSecond);
-            peakBytes = Math.max(peakBytes, bytesPerSecond);
-            throughputSeries.add(orderedMap(
-                "second", entry.getKey(),
-                "label", entry.getKey() + "s",
-                "opsPerSecond", opsPerSecond,
-                "bytesPerSecond", bytesPerSecond,
-                "averageLatencyMs", exact == null ? round1(mean(windowLatencies)) : round1(asDouble(exact.get("latencyMs")) / Math.max(asLong(exact.get("records")), 1)),
-                "p95LatencyMs", round1(percentile(windowLatencies, 95)),
-                "operations", windowOperations
-            ));
-        }
-        Map<Integer, Integer> secondPositions = new LinkedHashMap<>();
-        List<Map<String, Object>> latencyTimeline = new ArrayList<>();
-        for (int index = 0; index < history.size(); index += 1) {
-            Map<String, Object> record = history.get(index);
-            int second = Math.max(asInt(record.get("second")), 1);
-            int position = secondPositions.getOrDefault(second, 0) + 1;
-            secondPositions.put(second, position);
-            double elapsedMs = asDouble(record.get("elapsedMs"));
-            latencyTimeline.add(
-                    orderedMap(
-                            "sequence", Math.max(0, asLong(state.get("totalRecordCount")) - history.size()) + index + 1,
-                            "operation",
-                                    String.valueOf(record.getOrDefault("operation", ""))
-                                            .toUpperCase(),
-                            "second", second,
-                            "elapsedMs", round1(elapsedMs),
-                            "label", benchmarkTimelineLabel(elapsedMs / 1000.0),
-                            "latencyMs", round1(asDouble(record.get("latencyMs"))),
-                            "sizeBytes", asInt(record.get("sizeBytes")),
-                            "bytesTransferred", asInt(record.get("bytesTransferred")),
-                            "operationCount", benchmarkOperationCount(record),
-                            "success",
-                                    !record.containsKey("success")
-                                            || Boolean.TRUE.equals(record.get("success")),
-                            "key", String.valueOf(record.getOrDefault("key", ""))));
-        }
-        List<Map<String, Object>> sizeLatencyBuckets = new ArrayList<>();
-        for (Map.Entry<Integer, List<Double>> entry : sizeLatency.entrySet()) {
-            sizeLatencyBuckets.add(orderedMap(
-                "sizeBytes", entry.getKey(),
-                "count", entry.getValue().size(),
-                "avgLatencyMs", round1(mean(entry.getValue())),
-                "p50LatencyMs", round1(percentile(entry.getValue(), 50)),
-                "p95LatencyMs", round1(percentile(entry.getValue(), 95)),
-                "p99LatencyMs", round1(percentile(entry.getValue(), 99))
-            ));
-        }
-        int sampleCount = Math.max(throughputSeries.size(), 1);
-        long averageObjectSize = benchmarkSizes((Map<String, Object>) state.get("config"))
-            .stream().mapToLong(Integer::longValue).sum();
-        List<Integer> sizes = benchmarkSizes((Map<String, Object>) state.get("config"));
-        if (!sizes.isEmpty()) {
-            averageObjectSize /= sizes.size();
-        }
-        return orderedMap(
-            "totalOperations", state.getOrDefault("processedCount", 0),
-            "operationsByType", state.getOrDefault("totalOperationsByType", operationsByType),
-            "latencyPercentilesMs", orderedMap(
-                "p50", round1(percentile(latencies, 50)),
-                "p75", round1(percentile(latencies, 75)),
-                "p90", round1(percentile(latencies, 90)),
-                "p95", round1(percentile(latencies, 95)),
-                "p99", round1(percentile(latencies, 99)),
-                "p999", round1(percentile(latencies, 99.9))
-            ),
-            "throughputSeries", throughputSeries,
-            "latencyTimeline", latencyTimeline,
-            "sizeLatencyBuckets", sizeLatencyBuckets,
-            "checksumStats", state.getOrDefault("totalChecksumStats", checksumStats),
-            "detailMetrics", orderedMap(
-                "checksumAlgorithm", ((Map<String, Object>) state.get("config")).getOrDefault("checksumAlgorithm", "sha256"),
-                "sampleCount", sampleCount,
-                "sampleWindowSeconds", 1,
-                "averageOpsPerSecond", round1(asDouble(state.get("processedCount")) / Math.max(asDouble(state.get("activeElapsedSeconds")), 0.000001)),
-                "peakOpsPerSecond", peakOps,
-                "averageBytesPerSecond", round1(asDouble(state.get("totalBytes")) / Math.max(asDouble(state.get("activeElapsedSeconds")), 0.000001)),
-                "peakBytesPerSecond", peakBytes,
-                "averageObjectSizeBytes", averageObjectSize,
-                "checksumValidated", ((Map<String, Object>) state.getOrDefault("totalChecksumStats", checksumStats)).getOrDefault("validated_success", 0),
-                "errorCount", state.getOrDefault("errorCount", 0),
-                "retryCount", state.getOrDefault("retryCount", 0),
-                "historyLimit", BenchmarkRuntime.HISTORY_LIMIT,
-                "historyRecordsRetained", history.size(),
-                "historyTruncated", asLong(state.get("totalRecordCount")) > history.size(),
-                "latencyStatisticsScope", "retained-recent-requests",
-                "cacheBytes", state.getOrDefault("cacheBytes", 0)
-            )
-        );
-    }
-
     private static void persistBenchmarkOutputs(Map<String, Object> state) throws IOException {
         @SuppressWarnings("unchecked")
         Map<String, Object> config = (Map<String, Object>) state.get("config");
         Path csvPath = Path.of(String.valueOf(config.get("csvOutputPath")));
         Path jsonPath = Path.of(String.valueOf(config.get("jsonOutputPath")));
         Path logPath = Path.of(String.valueOf(config.get("logFilePath")));
-        Files.createDirectories(csvPath.getParent());
-        Files.createDirectories(jsonPath.getParent());
-        Files.createDirectories(logPath.getParent());
-        List<String> csvLines =
-                new ArrayList<>(
-                        List.of(
-                                "second,operation,operationCount,latencyMs,sizeBytes,bytesTransferred,success,checksumState,key"));
-        for (Map<String, Object> record : mapList(state.get("history"))) {
-            csvLines.add(
-                asInt(record.get("second")) + ","
-                    + record.getOrDefault("operation", "") + ","
-                    + benchmarkOperationCount(record) + ","
-                    + round1(asDouble(record.get("latencyMs"))) + ","
-                    + asInt(record.get("sizeBytes")) + ","
-                    + asInt(record.get("bytesTransferred")) + ",true,"
-                    + record.getOrDefault("checksumState", "not_used") + ","
-                    + record.getOrDefault("key", "")
-            );
+        if (csvPath.getParent() != null) Files.createDirectories(csvPath.getParent());
+        if (jsonPath.getParent() != null) Files.createDirectories(jsonPath.getParent());
+        if (logPath.getParent() != null) Files.createDirectories(logPath.getParent());
+        if (!Files.exists(csvPath)) {
+            List<Map<String, Object>> history = mapList(state.get("history"));
+            StringBuilder csv = new StringBuilder(Math.max(128, history.size() * 96));
+            csv.append("second,operation,operationCount,latencyMs,sizeBytes,bytesTransferred,success,checksumState,key\n");
+            for (Map<String, Object> record : history) {
+                csv.append(asInt(record.get("second"))).append(',')
+                        .append(record.getOrDefault("operation", "")).append(',')
+                        .append(benchmarkOperationCount(record)).append(',')
+                        .append(round1(asDouble(record.get("latencyMs")))).append(',')
+                        .append(asInt(record.get("sizeBytes"))).append(',')
+                        .append(asInt(record.get("bytesTransferred"))).append(",true,")
+                        .append(record.getOrDefault("checksumState", "not_used")).append(',')
+                        .append(record.getOrDefault("key", "")).append('\n');
+            }
+            Files.writeString(csvPath, SecretHygiene.text(csv.toString()));
         }
-        if (!Files.exists(csvPath)) Files.writeString(csvPath, SecretHygiene.text(String.join("\n", csvLines) + "\n"));
         Files.writeString(jsonPath, writeJson(state.get("resultSummary")));
         Files.writeString(logPath, SecretHygiene.text(String.join("\n", stringList(state.get("liveLog")))));
     }
 
-    private static double averageBenchmarkLatency(Map<String, Object> state) {
-        return round1(asDouble(state.get("totalLatencyMs")) / Math.max(asLong(state.get("totalRecordCount")), 1));
-    }
-
-    private static double percentile(List<Double> values, double percentile) {
-        if (values.isEmpty()) {
-            return 0;
+    private static Map<String, Object> persistBenchmarkSnapshot(BenchmarkRuntime.Snapshot snap, boolean includeSummary)
+            throws IOException {
+        Map<String, Object> publicState = publicBenchmarkState(snap.toPublicState(includeSummary));
+        Path csvPath = Path.of(String.valueOf(snap.config.get("csvOutputPath")));
+        Path jsonPath = Path.of(String.valueOf(snap.config.get("jsonOutputPath")));
+        Path logPath = Path.of(String.valueOf(snap.config.get("logFilePath")));
+        if (csvPath.getParent() != null) Files.createDirectories(csvPath.getParent());
+        if (jsonPath.getParent() != null) Files.createDirectories(jsonPath.getParent());
+        if (logPath.getParent() != null) Files.createDirectories(logPath.getParent());
+        if (!Files.exists(csvPath)) {
+            StringBuilder csv = new StringBuilder(Math.max(128, snap.history.size() * 96));
+            csv.append("second,operation,operationCount,latencyMs,sizeBytes,bytesTransferred,success,checksumState,key\n");
+            for (BenchmarkRuntime.OpRecord rec : snap.history) {
+                csv.append(rec.second()).append(',')
+                        .append(rec.operation()).append(',')
+                        .append(rec.operationCount()).append(',')
+                        .append(rec.latencyMs()).append(',')
+                        .append(rec.sizeBytes()).append(',')
+                        .append(rec.bytesTransferred()).append(",true,")
+                        .append(rec.checksumState()).append(',')
+                        .append(rec.key()).append('\n');
+            }
+            Files.writeString(csvPath, SecretHygiene.text(csv.toString()));
         }
-        List<Double> sorted = new ArrayList<>(values);
-        sorted.sort(Double::compareTo);
-        if (sorted.size() == 1) {
-            return sorted.get(0);
-        }
-        double rank = ((sorted.size() - 1) * percentile) / 100.0;
-        int lower = (int) Math.floor(rank);
-        int upper = Math.min(lower + 1, sorted.size() - 1);
-        double weight = rank - lower;
-        return sorted.get(lower) + ((sorted.get(upper) - sorted.get(lower)) * weight);
-    }
-
-    private static double mean(List<Double> values) {
-        if (values.isEmpty()) {
-            return 0;
-        }
-        return values.stream().mapToDouble(Double::doubleValue).sum() / values.size();
+        Object summary = includeSummary ? publicState.get("resultSummary") : SecretHygiene.clean(snap.buildSummary());
+        MAPPER.writerWithDefaultPrettyPrinter().writeValue(jsonPath.toFile(), summary);
+        Files.writeString(logPath, SecretHygiene.text(String.join("\n", snap.liveLog)));
+        MAPPER.writeValue(benchmarkStatePath(snap.id).toFile(), publicState);
+        return publicState;
     }
 
     private static double round1(double value) {

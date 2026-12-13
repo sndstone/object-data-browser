@@ -641,21 +641,19 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
     ObjectEntry object,
     Rect anchor,
   ) async {
+    if (!controller.isCurrentRow(object)) return;
     final address = _s3Address(object.key);
     final targetContext = (
       controller.activeEngineId,
       controller.selectedProfile,
       controller.selectedBucket?.name,
     );
-    controller.clearObjectSelection();
-    await controller.setSelectedObject(
-      object,
-      openFolderOnSelect: false,
-      loadArtifacts: false,
-    );
-    if (!context.mounted) {
-      return;
-    }
+    final provider = controller.selectedProfile?.endpointType;
+    final scheme = provider == EndpointProfileType.azureBlob
+        ? null
+        : provider?.isGoogleCloudStorage == true
+            ? 'gs'
+            : 's3';
     final selected = await showAppMenu<String>(
       context: context,
       anchor: anchor,
@@ -681,12 +679,13 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
               icon: Icons.lock_outline,
               label: 'Download encrypted copy',
             ),
-          appMenuItem(
-            value: 'presign',
-            icon: Icons.link,
-            label: 'Generate presigned URL',
-            enabled: controller.profileCapability('object.presign'),
-          ),
+          if (scheme != null)
+            appMenuItem(
+              value: 'presign',
+              icon: Icons.link,
+              label: 'Generate presigned URL',
+              enabled: controller.profileCapability('object.presign'),
+            ),
         ],
         if (!object.isFolder &&
             (controller.selectedProfile?.endpointType ==
@@ -703,15 +702,11 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
           icon: Icons.content_copy_outlined,
           label: 'Copy key',
         ),
-        appMenuItem(
-          value: 'copy-uri',
-          icon: Icons.storage_outlined,
-          label:
-              controller.selectedProfile?.endpointType.isGoogleCloudStorage ==
-                      true
-                  ? 'Copy gs:// URI'
-                  : 'Copy s3:// URI',
-        ),
+        if (scheme != null)
+          appMenuItem(
+              value: 'copy-uri',
+              icon: Icons.storage_outlined,
+              label: 'Copy $scheme:// URI'),
         if (address != null)
           appMenuItem(
               value: 'copy-address', icon: Icons.link, label: 'Copy full URL'),
@@ -734,7 +729,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
       ],
     );
 
-    if (selected == null) return;
+    if (selected == null || !controller.isCurrentRow(object)) return;
     if (targetContext !=
         (
           controller.activeEngineId,
@@ -743,19 +738,10 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
         )) {
       return;
     }
-    // The popup owns its target even if another asynchronous selection completed.
-    await controller.setSelectedObject(object,
-        openFolderOnSelect: false, loadArtifacts: false);
+    // Menu actions target the clicked row independently of checked files.
     switch (selected) {
       case 'rename':
-        if (!context.mounted) return;
-        await showDialog<String>(
-            context: context,
-            builder: (_) => RenameDialog(
-                  path: controller.visibleObjectKey(object),
-                  onSave: (target) =>
-                      controller.renameObject(object.key, target),
-                ));
+        if (context.mounted) await _rename(context, object);
         return;
       case 'copy-key':
         await copyValue(controller, 'Key', object.key);
@@ -769,12 +755,21 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
       case 'copy-uri':
         await copyValue(
           controller,
-          'S3 URI',
-          '${controller.selectedProfile?.endpointType.isGoogleCloudStorage == true ? 'gs' : 's3'}://${controller.selectedBucket?.name}/${object.key}',
+          '${scheme!.toUpperCase()} URI',
+          '$scheme://${controller.selectedBucket?.name}/${object.key}',
         );
         return;
       case 'copy-url':
+      case 'presign':
+        if (!identical(controller.selectedObject, object)) {
+          await controller.setSelectedObject(object, loadArtifacts: false);
+        }
+        if (!identical(controller.selectedObject, object)) return;
         await controller.generateSelectedPresignedUrl();
+        if (selected == 'presign' ||
+            !identical(controller.selectedObject, object)) {
+          return;
+        }
         final bundle = controller.selectedObjectDetails?.presignedUrl;
         if (bundle != null &&
             controller.bannerSeverity != BannerSeverity.error) {
@@ -787,17 +782,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
       case 'inspect':
         await controller.setSelectedObject(object, openFolderOnSelect: false);
         if (!mounted || !context.mounted) return;
-        // Use the workspace width, which can be narrower than the window
-        // because of the navigation rail or UI scaling.
-        final width = _workspaceWidth;
-        if (Breakpoints.isPhone(width)) {
-          setState(() => _mobileSection = _MobileBrowserSection.inspector);
-        } else if (width < Breakpoints.smallDesktop) {
-          await _showInspectorDialog(context);
-        } else {
-          await controller.updateSettings(
-              controller.settings.copyWith(browserInspectorVisible: true));
-        }
+        await _revealInspector();
         return;
       case 'encrypted-copy':
         await controller.startSampleDownload(
@@ -806,18 +791,39 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
         );
         return;
       case 'download':
-        await controller.startSampleDownload();
-        return;
-      case 'presign':
-        await controller.generateSelectedPresignedUrl();
+        await controller.startSampleDownload(key: object.key);
         return;
       case 'delete':
         if (!context.mounted) return;
-        await _confirmDeleteObjects(context);
+        await _confirmDeleteObjects(context, key: object.key);
         return;
       default:
         return;
     }
+  }
+
+  Future<void> _revealInspector() async {
+    if (Breakpoints.isPhone(_workspaceWidth)) {
+      setState(() => _mobileSection = _MobileBrowserSection.inspector);
+    } else if (_workspaceWidth < Breakpoints.smallDesktop) {
+      await _showInspectorDialog(context);
+    } else if (!controller.settings.browserInspectorVisible) {
+      await controller.updateSettings(
+          controller.settings.copyWith(browserInspectorVisible: true));
+    }
+  }
+
+  Future<void> _shareObject() async {
+    final object = controller.selectedObject;
+    final previous = controller.selectedObjectDetails?.presignedUrl;
+    await controller.generateSelectedPresignedUrl();
+    if (!mounted ||
+        !identical(controller.selectedObject, object) ||
+        controller.inspectorTab != BrowserInspectorTab.presign) {
+      return;
+    }
+    final link = controller.selectedObjectDetails?.presignedUrl;
+    if (link != null && !identical(previous, link)) await _revealInspector();
   }
 
   Future<void> _showInspectorDialog(BuildContext context) async {
@@ -929,6 +935,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
               ]
             : controller.objectSelection.keys.toList();
     if (keys.isEmpty) return;
+    final revision = controller.listingRevision;
     final profileId = controller.selectedProfile?.id;
     final bucketName = controller.selectedBucket?.name;
     final engineId = controller.activeEngineId;
@@ -949,6 +956,7 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
                       child: Text('Delete ${keys.length} object(s)'))
                 ]));
     if (confirmed == true &&
+        controller.listingRevision == revision &&
         controller.selectedProfile?.id == profileId &&
         controller.selectedBucket?.name == bucketName &&
         controller.activeEngineId == engineId) {
@@ -1008,6 +1016,24 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
     }
   }
 
+  Future<void> _rename(BuildContext context, ObjectEntry object) async {
+    if (!controller.isCurrentRow(object)) return;
+    final revision = controller.listingRevision;
+    await showDialog<String>(
+        context: context,
+        builder: (_) => RenameDialog(
+              path: controller.visibleObjectKey(object),
+              onSave: (target) {
+                if (revision != controller.listingRevision ||
+                    !controller.isCurrentRow(object)) {
+                  throw StateError(
+                      'The listing changed. Select the object again.');
+                }
+                return controller.renameObject(object.key, target);
+              },
+            ));
+  }
+
   Widget _objectPanel(BuildContext context, {required bool compact}) {
     final panel = ObjectPanel(
         controller: controller,
@@ -1016,7 +1042,9 @@ class _BrowserWorkspaceState extends State<BrowserWorkspace> {
         onDelete: () => _confirmDeleteObjects(context),
         onCreatePrefix: () => _showCreatePrefixDialog(context),
         onInspector: _toggleInspector,
+        onShare: _shareObject,
         onManage: () => _manageObjects(context),
+        onRename: (object) => _rename(context, object),
         onContextMenu: (object, position) =>
             _showObjectContextMenu(context, object, position));
     return panel;

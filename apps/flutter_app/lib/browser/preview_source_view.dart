@@ -20,10 +20,20 @@ class PreviewSourceView extends StatefulWidget {
 }
 
 class _PreviewSourceViewState extends State<PreviewSourceView> {
+  // One measured document per mounted preview. Nothing is retained globally.
+  Object? _measurementKey;
+  ({
+    SourceCodePreview code,
+    double width,
+    double gutter,
+    String numbers
+  })? _layout;
   final _vertical = ScrollController();
   final _horizontal = ScrollController();
   @override
   void dispose() {
+    _layout = null;
+    _measurementKey = null;
     _vertical.dispose();
     _horizontal.dispose();
     super.dispose();
@@ -40,6 +50,8 @@ class _PreviewSourceViewState extends State<PreviewSourceView> {
     final language =
         sourcePreviewLanguage(widget.objectKey, widget.contentType);
     if (language == null) {
+      _layout = null;
+      _measurementKey = null;
       return Scrollbar(
           controller: _vertical,
           child: SingleChildScrollView(
@@ -47,23 +59,46 @@ class _PreviewSourceViewState extends State<PreviewSourceView> {
               padding: const EdgeInsets.all(12),
               child: SelectableText(source, style: style)));
     }
-    final lines = source.split('\n').length;
-    final code =
-        SourceCodePreview(source: source, language: language, textStyle: style);
-    final painter = TextPainter(
-        text: code.highlightedSpan(context),
-        textDirection: Directionality.of(context),
-        textScaler: MediaQuery.textScalerOf(context))
-      ..layout();
-    final sourceWidth = painter.width + 24;
-    painter.dispose();
-    final numberPainter = TextPainter(
-        text: TextSpan(text: '8' * lines.toString().length, style: style),
-        textDirection: Directionality.of(context),
-        textScaler: MediaQuery.textScalerOf(context))
-      ..layout();
-    final gutter = math.max(28.0, numberPainter.width + 16);
-    numberPainter.dispose();
+    final input = (
+      source,
+      widget.objectKey,
+      language,
+      style,
+      theme.colorScheme,
+      Directionality.of(context),
+      MediaQuery.textScalerOf(context)
+    );
+    if (_measurementKey != input) {
+      final lines = source.split('\n').length;
+      final code = SourceCodePreview(
+              source: source, language: language, textStyle: style)
+          .prepare(context);
+      final painter = TextPainter(
+          text: code.highlightedSpan(context),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context))
+        ..layout();
+      final sourceWidth = painter.width + 24;
+      painter.dispose();
+      final numberPainter = TextPainter(
+          text: TextSpan(text: '8' * lines.toString().length, style: style),
+          textDirection: Directionality.of(context),
+          textScaler: MediaQuery.textScalerOf(context))
+        ..layout();
+      final gutter = math.max(28.0, numberPainter.width + 16);
+      numberPainter.dispose();
+      _layout = (
+        code: code,
+        width: sourceWidth,
+        gutter: gutter,
+        numbers: List.generate(lines, (n) => '${n + 1}').join('\n')
+      );
+      _measurementKey = input;
+    }
+    final layout = _layout!;
+    final gutter = layout.gutter;
+    final sourceWidth = layout.width;
+    final code = layout.code;
     return LayoutBuilder(
         builder: (context, constraints) => Scrollbar(
               controller: _vertical,
@@ -78,9 +113,7 @@ class _PreviewSourceViewState extends State<PreviewSourceView> {
                             child: ExcludeSemantics(
                                 child: Padding(
                                     padding: const EdgeInsets.only(right: 10),
-                                    child: Text(
-                                        List.generate(lines, (n) => '${n + 1}')
-                                            .join('\n'),
+                                    child: Text(layout.numbers,
                                         textAlign: TextAlign.right,
                                         style: style.copyWith(
                                             color: theme

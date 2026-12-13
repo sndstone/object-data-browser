@@ -45,35 +45,144 @@ _STDOUT_LOCK = threading.Lock()
 _STDERR_LOCK = threading.Lock()
 _CUSTOMER_KEYS: dict[str, int] = {}
 _CUSTOMER_KEYS_LOCK = threading.RLock()
+_CUSTOMER_KEY_NAMES = frozenset({
+    'customerkey', 'ssecustomerkey', 'copysourcessecustomerkey', 'filekey', 'filename',
+    'xamzserversideencryptioncustomerkey',
+    'xamzcopysourceserversideencryptioncustomerkey', 'xmsencryptionkey',
+    'privatekey', 'accesstoken', 'refreshtoken', 'assertion',
+    'signedurl', 'resumablesessionuri',
+})
+_SAFE_BENCHMARK_FIELD_NAMES = frozenset({
+    'sequence', 'timestamp', 'elapsedMs', 'second', 'operation', 'operationCount',
+    'latencyMs', 'sizeBytes', 'bytesTransferred', 'success', 'checksumState',
+    'retryCount', 'errorCode', 'key', 'label', 'timingPrecision', 'opsPerSecond',
+    'bytesPerSecond', 'averageLatencyMs', 'p95LatencyMs', 'operations',
+    'latencyByOperationMs', 'count', 'avgLatencyMs', 'p50LatencyMs', 'p99LatencyMs',
+    'p50', 'p75', 'p90', 'p95', 'p99', 'p999', 'sharePct', 'avgOpsPerSecond',
+    'peakOpsPerSecond', 'totalOperations', 'operationsByType', 'latencyPercentilesMs',
+    'latencyPercentilesByOperationMs', 'throughputSeries', 'latencyTimeline',
+    'sizeLatencyBuckets', 'checksumStats', 'detailMetrics', 'operationDetails',
+    'validated_success', 'validated_failure', 'not_used', 'PUT', 'GET', 'DELETE',
+})
 
 
 def _is_customer_key(name):
-    return str(name).lower().replace('-', '').replace('_', '') in {
-        'customerkey', 'ssecustomerkey', 'copysourcessecustomerkey', 'filekey', 'filename',
-        'xamzserversideencryptioncustomerkey',
-        'xamzcopysourceserversideencryptioncustomerkey', 'xmsencryptionkey',
-        'privatekey', 'accesstoken', 'refreshtoken', 'assertion',
-        'signedurl', 'resumablesessionuri',
-    }
+    if type(name) is str:
+        if name in _SAFE_BENCHMARK_FIELD_NAMES:
+            return False
+        normalized = name.lower().replace('-', '').replace('_', '')
+    else:
+        normalized = str(name).lower().replace('-', '').replace('_', '')
+    return normalized in _CUSTOMER_KEY_NAMES
+
+
+def _active_customer_keys() -> tuple[str, ...]:
+    with _CUSTOMER_KEYS_LOCK:
+        return tuple(_CUSTOMER_KEYS) if _CUSTOMER_KEYS else ()
 
 
 def _redact_customer_text(value):
     with _CUSTOMER_KEYS_LOCK:
+        if not _CUSTOMER_KEYS:
+            return value
         for key in _CUSTOMER_KEYS:
             value = value.replace(key, '[redacted]')
     return value
 
 
+def _redact_with_keys(value: str, keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = value.replace(key, '[redacted]')
+    return value
+
+
 def _safe_diagnostics(value):
     """Remove customer secrets at every output/persistence boundary."""
-    if isinstance(value, dict):
-        return {k: '[redacted]' if _is_customer_key(k) else _safe_diagnostics(v)
-                for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_safe_diagnostics(v) for v in value]
-    if isinstance(value, str):
-        return _redact_customer_text(value)
-    return value
+    keys = _active_customer_keys()
+    if not keys:
+        def walk_clean(item):
+            t = type(item)
+            if t is str or t is int or t is float or t is bool or item is None:
+                return item
+            if t is dict:
+                return {k: '[redacted]' if _is_customer_key(k) else walk_clean(v)
+                        for k, v in item.items()}
+            if t is list or t is tuple:
+                return [walk_clean(v) for v in item]
+            if isinstance(item, dict):
+                return {k: '[redacted]' if _is_customer_key(k) else walk_clean(v)
+                        for k, v in item.items()}
+            if isinstance(item, (list, tuple)):
+                return [walk_clean(v) for v in item]
+            return item
+        return walk_clean(value)
+
+    def walk_redact(item):
+        t = type(item)
+        if t is str:
+            return _redact_with_keys(item, keys)
+        if t is int or t is float or t is bool or item is None:
+            return item
+        if isinstance(item, dict):
+            return {k: '[redacted]' if _is_customer_key(k) else walk_redact(v)
+                    for k, v in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [walk_redact(v) for v in item]
+        if isinstance(item, str):
+            return _redact_with_keys(item, keys)
+        return item
+
+    return walk_redact(value)
+
+
+def _clone_json_safe(value):
+    """Clone and sanitize a JSON-compatible value without a dumps/loads roundtrip."""
+    keys = _active_customer_keys()
+    if not keys:
+        def clone_clean(item):
+            t = type(item)
+            if t is int or t is float or t is bool or t is str or item is None:
+                return item
+            if t is dict:
+                return {str(k): '[redacted]' if _is_customer_key(k) else clone_clean(v)
+                        for k, v in item.items()}
+            if t is list or t is tuple:
+                return [clone_clean(v) for v in item]
+            if isinstance(item, datetime):
+                return _serialize_dt(item)
+            if isinstance(item, dict):
+                return {str(k): '[redacted]' if _is_customer_key(k) else clone_clean(v)
+                        for k, v in item.items()}
+            if isinstance(item, (list, tuple)):
+                return [clone_clean(v) for v in item]
+            if isinstance(item, str):
+                return str(item)
+            return _serialize_dt(item)
+        return clone_clean(value)
+
+    def clone_redact(item):
+        t = type(item)
+        if t is int or t is float or t is bool or item is None:
+            return item
+        if t is str:
+            return _redact_with_keys(item, keys)
+        if t is dict:
+            return {str(k): '[redacted]' if _is_customer_key(k) else clone_redact(v)
+                    for k, v in item.items()}
+        if t is list or t is tuple:
+            return [clone_redact(v) for v in item]
+        if isinstance(item, datetime):
+            return _serialize_dt(item)
+        if isinstance(item, dict):
+            return {str(k): '[redacted]' if _is_customer_key(k) else clone_redact(v)
+                    for k, v in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [clone_redact(v) for v in item]
+        if isinstance(item, str):
+            return _redact_with_keys(str(item), keys)
+        return _serialize_dt(item)
+
+    return clone_redact(value)
 
 
 @contextmanager
@@ -93,15 +202,17 @@ def _customer_key_scope(payload):
         elif isinstance(value, list):
             for item in value: collect(item)
     collect(payload)
-    with _CUSTOMER_KEYS_LOCK:
-        for key in keys: _CUSTOMER_KEYS[key] = _CUSTOMER_KEYS.get(key, 0) + 1
+    if keys:
+        with _CUSTOMER_KEYS_LOCK:
+            for key in keys: _CUSTOMER_KEYS[key] = _CUSTOMER_KEYS.get(key, 0) + 1
     try:
         yield
     finally:
-        with _CUSTOMER_KEYS_LOCK:
-            for key in keys:
-                _CUSTOMER_KEYS[key] -= 1
-                if not _CUSTOMER_KEYS[key]: del _CUSTOMER_KEYS[key]
+        if keys:
+            with _CUSTOMER_KEYS_LOCK:
+                for key in keys:
+                    _CUSTOMER_KEYS[key] -= 1
+                    if not _CUSTOMER_KEYS[key]: del _CUSTOMER_KEYS[key]
 
 
 def _write_stdout_line(text: str) -> None:
@@ -523,15 +634,37 @@ def _new_client(profile: Profile, conformance: bool = False):
             "python-engine",
         )
     client = session.client("s3", **client_kwargs)
-    def request_context(params, model, **kwargs):
-        members = model.input_shape.members if model.input_shape else {}
-        if profile.requester_pays and "RequestPayer" in members:
-            params.setdefault("RequestPayer", "requester")
-        if profile.expected_bucket_owner and "ExpectedBucketOwner" in members:
-            params.setdefault("ExpectedBucketOwner", profile.expected_bucket_owner)
-    client.meta.events.register("before-parameter-build.s3", request_context)
+    events = client.meta.events
+    if profile.requester_pays or profile.expected_bucket_owner:
+        def request_context(params, model, **kwargs):
+            members = model.input_shape.members if model.input_shape else {}
+            if profile.requester_pays and "RequestPayer" in members:
+                params.setdefault("RequestPayer", "requester")
+            if profile.expected_bucket_owner and "ExpectedBucketOwner" in members:
+                params.setdefault("ExpectedBucketOwner", profile.expected_bucket_owner)
+        events.register("before-parameter-build.s3", request_context)
+    if not conformance:
+        # Avoid an extra 100-continue round-trip and BytesIO chunking for small
+        # in-memory bytes payloads while leaving checksum/streaming wrappers intact.
+        def _tag_small_bytes(params, **kwargs):
+            body = params.get("Body")
+            if isinstance(body, bytes) and len(body) <= 2 * 1024 * 1024:
+                wrapped = io.BytesIO(body)
+                wrapped._inline_bytes = body
+                params["Body"] = wrapped
+
+        def _unwrap_small_bytes(model, params, **kwargs):
+            raw = getattr(params.get("body"), "_inline_bytes", None)
+            if raw is not None:
+                headers = params.get("headers")
+                if headers is not None and headers.get("Expect") == "100-continue":
+                    del headers["Expect"]
+                params["body"] = raw
+
+        for op_name in ("PutObject", "UploadPart"):
+            events.register_first(f"before-parameter-build.s3.{op_name}", _tag_small_bytes)
+            events.register_last(f"before-call.s3.{op_name}", _unwrap_small_bytes)
     if profile.enable_api_logging or profile.enable_debug_logging:
-        events = client.meta.events
         events.register(
             "before-send.s3",
             lambda request, **kwargs: _log_http_send(profile, request),
@@ -4524,13 +4657,14 @@ def _read_benchmark_state(run_id: str) -> dict[str, Any]:
     return public
 
 
-def _write_benchmark_state(state: dict[str, Any]) -> None:
+def _write_benchmark_state(state: dict[str, Any], already_public: bool = False) -> None:
     path = _benchmark_state_path(str(state["id"]))
     temporary = path.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    payload = state if already_public else _public_benchmark(state)
     try:
         with temporary.open("x", encoding="utf-8") as output:
             os.chmod(temporary, 0o600)
-            json.dump(_public_benchmark(state), output)
+            json.dump(payload, output)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -4548,7 +4682,7 @@ def _scrub_legacy_benchmark_artifacts():
             if public.get('status') in {'running', 'paused'}:
                 public['status'] = 'paused'
                 public['requiresReauthorization'] = True
-            _write_benchmark_state(public)
+            _write_benchmark_state(public, already_public=True)
         except (OSError, ValueError, TypeError, SidecarError):
             # Do not inspect foreign or malformed artifacts further, and never
             # print their contents into diagnostics.
@@ -4556,7 +4690,7 @@ def _scrub_legacy_benchmark_artifacts():
 
 
 def _now_iso() -> str:
-    return _serialize_dt(datetime.now(tz=timezone.utc))
+    return datetime.now(tz=timezone.utc).isoformat()
 
 
 def _benchmark_ratios(workload_type: str) -> list[tuple[str, int]]:
@@ -4646,27 +4780,34 @@ def _benchmark_payload_bytes(run_id: str, key: str, size_bytes: int, random_data
     return (bytes(pattern) * repeats)[:size_bytes]
 
 
-def _benchmark_percentile(values: list[float], percentile: float) -> float:
-    if not values:
+def _benchmark_percentile_sorted(ordered: list[float], percentile: float) -> float:
+    n = len(ordered)
+    if n == 0:
         return 0.0
-    ordered = sorted(values)
-    if len(ordered) == 1:
+    if n == 1:
         return float(ordered[0])
-    rank = ((len(ordered) - 1) * percentile) / 100
+    rank = ((n - 1) * percentile) / 100
     lower = int(rank)
-    upper = min(lower + 1, len(ordered) - 1)
+    upper = lower + 1 if lower + 1 < n else n - 1
     weight = rank - lower
     return float(ordered[lower] + ((ordered[upper] - ordered[lower]) * weight))
 
 
+def _benchmark_percentile(values: list[float], percentile: float) -> float:
+    if not values:
+        return 0.0
+    return _benchmark_percentile_sorted(sorted(values), percentile)
+
+
 def _benchmark_latency_percentiles(values: list[float]) -> dict[str, float]:
+    ordered = sorted(values)
     return {
-        "p50": round(_benchmark_percentile(values, 50), 1),
-        "p75": round(_benchmark_percentile(values, 75), 1),
-        "p90": round(_benchmark_percentile(values, 90), 1),
-        "p95": round(_benchmark_percentile(values, 95), 1),
-        "p99": round(_benchmark_percentile(values, 99), 1),
-        "p999": round(_benchmark_percentile(values, 99.9), 1),
+        "p50": round(_benchmark_percentile_sorted(ordered, 50), 1),
+        "p75": round(_benchmark_percentile_sorted(ordered, 75), 1),
+        "p90": round(_benchmark_percentile_sorted(ordered, 90), 1),
+        "p95": round(_benchmark_percentile_sorted(ordered, 95), 1),
+        "p99": round(_benchmark_percentile_sorted(ordered, 99), 1),
+        "p999": round(_benchmark_percentile_sorted(ordered, 99.9), 1),
     }
 
 
@@ -4720,7 +4861,17 @@ def _benchmark_upsert_active_object(
     active_objects: list[dict[str, Any]],
     key: str,
     size_bytes: int,
+    active_index_map: dict[str, dict[str, Any]] | None = None,
 ) -> None:
+    if active_index_map is not None:
+        entry = active_index_map.get(key)
+        if entry is not None:
+            entry["sizeBytes"] = size_bytes
+            return
+        entry = {"key": key, "sizeBytes": size_bytes}
+        active_objects.append(entry)
+        active_index_map[key] = entry
+        return
     for entry in active_objects:
         if str(entry.get("key", "")) == key:
             entry["sizeBytes"] = size_bytes
@@ -4734,152 +4885,251 @@ def _is_missing_benchmark_key(error: Exception) -> bool:
     return code in {"NoSuchKey", "NotFound", "404"} or "does not exist" in message
 
 
-def _rebuild_benchmark_summary(state: dict[str, Any]) -> dict[str, Any]:
-    config = dict(state.get("config") or {})
-    history = [dict(item) for item in state.get("history", [])]
-    elapsed_seconds = max(float(state.get('activeElapsedSeconds') or 0),
-                          max((float(item.get('elapsedMs') or 0) / 1000 for item in history), default=0))
-    totals = state.get('historyTotals')
-    operations_by_type = dict(totals['operationsByType']) if totals else _benchmark_operations_from_history(history)
-    latency_values = [float(item.get("latencyMs", 0) or 0) for item in history]
-    checksum_stats = {"validated_success": 0, "validated_failure": 0, "not_used": 0}
-    for record in history:
-        checksum_state = str(record.get("checksumState", "not_used"))
-        if checksum_state not in checksum_stats:
-            checksum_stats[checksum_state] = 0
-        checksum_stats[checksum_state] += _benchmark_operation_count(record)
-    if totals:
-        checksum_stats = dict(totals['checksumStats'])
+def _benchmark_timeline_entry(sequence: int, record: dict[str, Any]) -> dict[str, Any]:
+    second_raw = record.get("second", 1)
+    second = int(second_raw) if second_raw else 1
+    if second < 1:
+        second = 1
+    raw_elapsed = record.get("elapsedMs")
+    measured = raw_elapsed is not None
+    elapsed_ms = float(raw_elapsed) if measured else (second - 1) * 1000.0
+    op_count_raw = record.get("operationCount", 1)
+    operation_count = int(op_count_raw) if op_count_raw else 1
+    if operation_count < 1:
+        operation_count = 1
+    return {
+        "sequence": int(record.get('sequence') or sequence),
+        "operation": str(record.get("operation", "")).upper(),
+        "second": second,
+        "elapsedMs": elapsed_ms,
+        "label": _benchmark_timeline_label(elapsed_ms / 1000),
+        "timingPrecision": "measured" if measured else "second",
+        "latencyMs": round(float(record.get("latencyMs", 0) or 0), 1),
+        "sizeBytes": int(record.get("sizeBytes", 0) or 0),
+        "bytesTransferred": int(record.get("bytesTransferred", 0) or 0),
+        "operationCount": operation_count,
+        "success": bool(record.get("success", True)),
+        "key": str(record.get("key", "")),
+    }
 
-    windows: dict[int, list[dict[str, Any]]] = {}
-    for record in history:
-        second = max(int(record.get("second", 1) or 1), 1)
-        windows.setdefault(second, []).append(record)
+
+def _rebuild_benchmark_summary(
+    state: dict[str, Any],
+    prebuilt_timeline: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    config = state.get("config") or {}
+    history = state.get("history") or []
+    totals = state.get('historyTotals')
+
+    max_elapsed_ms = 0.0
+    latency_values: list[float] = []
+    latencies_by_op: dict[str, list[float]] = {}
+    latencies_by_size: dict[int, list[float]] = {}
+    checksum_stats = {"validated_success": 0, "validated_failure": 0, "not_used": 0}
+    ops_from_history: dict[str, int] = {"PUT": 0, "GET": 0, "DELETE": 0}
+    windows: dict[int, dict[str, Any]] = {}
+    build_timeline = prebuilt_timeline is None
+    latency_timeline: list[dict[str, Any]] = [] if build_timeline else prebuilt_timeline
+    total_ops_hist = 0
+    total_bytes_hist = 0
+    failures_hist = 0
+    retries_hist = 0
+
+    for sequence, record in enumerate(history, start=1):
+        second_raw = record.get("second", 1)
+        second = int(second_raw) if second_raw else 1
+        if second < 1:
+            second = 1
+        raw_elapsed = record.get("elapsedMs")
+        measured = raw_elapsed is not None
+        if measured:
+            elapsed_ms = float(raw_elapsed)
+            if elapsed_ms > max_elapsed_ms:
+                max_elapsed_ms = elapsed_ms
+        else:
+            elapsed_ms = (second - 1) * 1000.0
+        latency_ms = float(record.get("latencyMs", 0) or 0)
+        latency_values.append(latency_ms)
+        operation = str(record.get("operation", "")).upper()
+        op_count_raw = record.get("operationCount", 1)
+        operation_count = int(op_count_raw) if op_count_raw else 1
+        if operation_count < 1:
+            operation_count = 1
+        size_bytes = int(record.get("sizeBytes", 0) or 0)
+        bytes_transferred = int(record.get("bytesTransferred", 0) or 0)
+        success = bool(record.get("success", True))
+
+        if not totals:
+            ops_from_history[operation] = ops_from_history.get(operation, 0) + operation_count
+            checksum_state = str(record.get("checksumState", "not_used"))
+            checksum_stats[checksum_state] = checksum_stats.get(checksum_state, 0) + operation_count
+            total_ops_hist += operation_count
+            total_bytes_hist += bytes_transferred
+            if not success:
+                failures_hist += 1
+            retries_hist += int(record.get("retryCount") or 0)
+
+        op_lat_list = latencies_by_op.get(operation)
+        if op_lat_list is None:
+            latencies_by_op[operation] = [latency_ms]
+        else:
+            op_lat_list.append(latency_ms)
+
+        if size_bytes > 0:
+            size_lat_list = latencies_by_size.get(size_bytes)
+            if size_lat_list is None:
+                latencies_by_size[size_bytes] = [latency_ms]
+            else:
+                size_lat_list.append(latency_ms)
+
+        window = windows.get(second)
+        if window is None:
+            window = {
+                "latencies": [latency_ms],
+                "lat_sum": latency_ms,
+                "ops": operation_count,
+                "bytes": bytes_transferred,
+                "per_op": {operation: operation_count},
+                "op_lat_sum": {operation: latency_ms},
+                "op_lat_cnt": {operation: 1},
+            }
+            windows[second] = window
+        else:
+            window["latencies"].append(latency_ms)
+            window["lat_sum"] += latency_ms
+            window["ops"] += operation_count
+            window["bytes"] += bytes_transferred
+            per_op = window["per_op"]
+            per_op[operation] = per_op.get(operation, 0) + operation_count
+            op_sum = window["op_lat_sum"]
+            op_cnt = window["op_lat_cnt"]
+            op_sum[operation] = op_sum.get(operation, 0.0) + latency_ms
+            op_cnt[operation] = op_cnt.get(operation, 0) + 1
+
+        if build_timeline:
+            latency_timeline.append(
+                {
+                    "sequence": int(record.get('sequence') or sequence),
+                    "operation": operation,
+                    "second": second,
+                    "elapsedMs": elapsed_ms,
+                    "label": _benchmark_timeline_label(elapsed_ms / 1000),
+                    "timingPrecision": "measured" if measured else "second",
+                    "latencyMs": round(latency_ms, 1),
+                    "sizeBytes": size_bytes,
+                    "bytesTransferred": bytes_transferred,
+                    "operationCount": operation_count,
+                    "success": success,
+                    "key": str(record.get("key", "")),
+                }
+            )
+
+    elapsed_seconds = max(float(state.get('activeElapsedSeconds') or 0), max_elapsed_ms / 1000)
+    if totals:
+        operations_by_type = dict(totals['operationsByType'])
+        checksum_stats = dict(totals['checksumStats'])
+        total_operations = int(totals['operationCount'])
+        total_bytes = int(totals['bytesTransferred'])
+        failures = int(totals['errorCount'])
+        retry_count = int(totals['retryCount'])
+        history_record_count = int(totals['records'])
+    else:
+        operations_by_type = {k: v for k, v in ops_from_history.items() if v > 0}
+        total_operations = total_ops_hist
+        total_bytes = total_bytes_hist
+        failures = failures_hist
+        retry_count = retries_hist
+        history_record_count = len(history)
 
     throughput_series: list[dict[str, Any]] = []
+    peak_ops = 0
+    peak_bytes = 0
+    peak_ops_by_type: dict[str, int] = {}
     for second in sorted(windows):
-        items = windows[second]
-        latencies = [float(item.get("latencyMs", 0) or 0) for item in items]
-        per_operation: dict[str, int] = {}
-        latency_by_operation: dict[str, list[float]] = {}
-        bytes_per_second = 0
-        for item in items:
-            operation = str(item.get("operation", "")).upper()
-            operation_count = _benchmark_operation_count(item)
-            per_operation[operation] = per_operation.get(operation, 0) + operation_count
-            latency_by_operation.setdefault(operation, []).append(
-                float(item.get("latencyMs", 0) or 0)
-            )
-            bytes_per_second += int(item.get("bytesTransferred", 0) or 0)
-        ops_per_second = sum(_benchmark_operation_count(item) for item in items)
+        window = windows[second]
+        latencies = window["latencies"]
+        ops_per_second = window["ops"]
+        bytes_per_second = window["bytes"]
+        if ops_per_second > peak_ops:
+            peak_ops = ops_per_second
+        if bytes_per_second > peak_bytes:
+            peak_bytes = bytes_per_second
+        per_operation = window["per_op"]
+        for op_name, op_val in per_operation.items():
+            if op_val > peak_ops_by_type.get(op_name, 0):
+                peak_ops_by_type[op_name] = op_val
+        op_sum = window["op_lat_sum"]
+        op_cnt = window["op_lat_cnt"]
         throughput_series.append(
             {
                 "second": second,
                 "label": f"{second}s",
                 "opsPerSecond": ops_per_second,
                 "bytesPerSecond": bytes_per_second,
-                "averageLatencyMs": round(sum(latencies) / max(len(latencies), 1), 1),
+                "averageLatencyMs": round(window["lat_sum"] / len(latencies), 1),
                 "p95LatencyMs": round(_benchmark_percentile(latencies, 95), 1),
                 "operations": per_operation,
                 "latencyByOperationMs": {
-                    operation: round(sum(values) / max(len(values), 1), 1)
-                    for operation, values in latency_by_operation.items()
+                    operation: round(op_sum[operation] / op_cnt[operation], 1)
+                    for operation in op_sum
                 },
             }
         )
 
-    latency_timeline: list[dict[str, Any]] = []
-    for sequence, record in enumerate(history, start=1):
-        second = max(int(record.get("second", 1) or 1), 1)
-        measured = record.get('elapsedMs') is not None
-        # Older saved runs have only a one-second bucket. Keep that explicitly
-        # coarse instead of fabricating evenly spaced completion timestamps.
-        elapsed_ms = float(record['elapsedMs']) if measured else (second - 1) * 1000.0
-        latency_timeline.append(
-            {
-                "sequence": int(record.get('sequence') or sequence),
-                "operation": str(record.get("operation", "")).upper(),
-                "second": second,
-                "elapsedMs": elapsed_ms,
-                "label": _benchmark_timeline_label(elapsed_ms / 1000),
-                "timingPrecision": "measured" if measured else "second",
-                "latencyMs": round(float(record.get("latencyMs", 0) or 0), 1),
-                "sizeBytes": int(record.get("sizeBytes", 0) or 0),
-                "bytesTransferred": int(record.get("bytesTransferred", 0) or 0),
-                "operationCount": _benchmark_operation_count(record),
-                "success": bool(record.get("success", True)),
-                "key": str(record.get("key", "")),
-            }
-        )
-
+    size_list = _benchmark_size_list(config)
+    observed_sizes = sorted(set(latencies_by_size.keys()) | set(size_list))
     size_latency_buckets: list[dict[str, Any]] = []
-    observed_sizes = sorted(
-        {
-            int(record.get("sizeBytes", 0) or 0)
-            for record in history
-            if int(record.get("sizeBytes", 0) or 0) > 0
-        }
-        | set(_benchmark_size_list(config))
-    )
     for size_bytes in observed_sizes:
-        bucket_latencies = [
-            float(item.get("latencyMs", 0) or 0)
-            for item in history
-            if int(item.get("sizeBytes", 0) or 0) == size_bytes
-        ]
-        size_latency_buckets.append(
-            {
-                "sizeBytes": size_bytes,
-                "count": len(bucket_latencies),
-                "avgLatencyMs": round(sum(bucket_latencies) / max(len(bucket_latencies), 1), 1)
-                if bucket_latencies
-                else 0.0,
-                "p50LatencyMs": round(_benchmark_percentile(bucket_latencies, 50), 1),
-                "p95LatencyMs": round(_benchmark_percentile(bucket_latencies, 95), 1),
-                "p99LatencyMs": round(_benchmark_percentile(bucket_latencies, 99), 1),
-            }
-        )
+        bucket_latencies = latencies_by_size.get(size_bytes)
+        if bucket_latencies:
+            ordered_bucket = sorted(bucket_latencies)
+            size_latency_buckets.append(
+                {
+                    "sizeBytes": size_bytes,
+                    "count": len(ordered_bucket),
+                    "avgLatencyMs": round(sum(ordered_bucket) / len(ordered_bucket), 1),
+                    "p50LatencyMs": round(_benchmark_percentile_sorted(ordered_bucket, 50), 1),
+                    "p95LatencyMs": round(_benchmark_percentile_sorted(ordered_bucket, 95), 1),
+                    "p99LatencyMs": round(_benchmark_percentile_sorted(ordered_bucket, 99), 1),
+                }
+            )
+        else:
+            size_latency_buckets.append(
+                {
+                    "sizeBytes": size_bytes,
+                    "count": 0,
+                    "avgLatencyMs": 0.0,
+                    "p50LatencyMs": 0.0,
+                    "p95LatencyMs": 0.0,
+                    "p99LatencyMs": 0.0,
+                }
+            )
 
     latency_percentiles_by_operation: dict[str, dict[str, float]] = {}
     operation_details: list[dict[str, Any]] = []
-    total_operations = int(totals['operationCount']) if totals else sum(_benchmark_operation_count(item) for item in history)
     sample_count = len(throughput_series)
+    denom_ops = max(total_operations, 1)
     for operation, count in operations_by_type.items():
-        op_latencies = [
-            float(item.get("latencyMs", 0) or 0)
-            for item in history
-            if str(item.get("operation", "")).upper() == operation
-        ]
+        op_latencies = latencies_by_op.get(operation) or []
         latency_percentiles = _benchmark_latency_percentiles(op_latencies)
         latency_percentiles_by_operation[operation] = latency_percentiles
-        per_window = [
-            int(window.get("operations", {}).get(operation, 0) or 0)
-            for window in throughput_series
-        ]
         operation_details.append(
             {
                 "operation": operation,
                 "count": count,
-                "sharePct": round((count / max(total_operations, 1)) * 100, 1),
+                "sharePct": round((count / denom_ops) * 100, 1),
                 "avgOpsPerSecond": round(count / elapsed_seconds, 1) if elapsed_seconds > 0 else 0.0,
-                "peakOpsPerSecond": max(per_window) if per_window else 0,
+                "peakOpsPerSecond": peak_ops_by_type.get(operation, 0),
                 "p50LatencyMs": latency_percentiles["p50"],
                 "p95LatencyMs": latency_percentiles["p95"],
                 "p99LatencyMs": latency_percentiles["p99"],
             }
         )
 
-    total_bytes = int(totals['bytesTransferred']) if totals else sum(int(item.get('bytesTransferred') or 0) for item in history)
-    average_bytes = (total_bytes
-                     / elapsed_seconds) if elapsed_seconds > 0 else 0.0
-    peak_bytes = max(
-        [int(item.get("bytesPerSecond", 0) or 0) for item in throughput_series] or [0]
-    )
-    average_ops = total_operations / elapsed_seconds if elapsed_seconds > 0 else 0.0
-    peak_ops = max([int(item.get("opsPerSecond", 0) or 0) for item in throughput_series] or [0])
-    size_list = _benchmark_size_list(config)
+    average_bytes = (total_bytes / elapsed_seconds) if elapsed_seconds > 0 else 0.0
+    average_ops = (total_operations / elapsed_seconds) if elapsed_seconds > 0 else 0.0
     average_object_size = int(sum(size_list) / max(len(size_list), 1))
-    failures = int(totals['errorCount']) if totals else len([item for item in history if not bool(item.get("success", True))])
+    scope = 'recent-records' if totals and totals['records'] > len(history) else 'all-records'
 
     return {
         "totalOperations": total_operations,
@@ -4895,10 +5145,10 @@ def _rebuild_benchmark_summary(state: dict[str, Any]) -> dict[str, Any]:
             "sampleWindowSeconds": 1,
             "activeElapsedSeconds": elapsed_seconds,
             "historyLimit": _BENCHMARK_HISTORY_LIMIT,
-            "historyRecordCount": int(totals['records']) if totals else len(history),
+            "historyRecordCount": history_record_count,
             "retainedHistoryRecords": len(history),
-            "latencyPercentileScope": 'recent-records' if totals and totals['records'] > len(history) else 'all-records',
-            "peakThroughputScope": 'recent-records' if totals and totals['records'] > len(history) else 'all-records',
+            "latencyPercentileScope": scope,
+            "peakThroughputScope": scope,
             "totalBytesTransferred": total_bytes,
             "averageOpsPerSecond": round(average_ops, 1),
             "peakOpsPerSecond": peak_ops,
@@ -4907,7 +5157,7 @@ def _rebuild_benchmark_summary(state: dict[str, Any]) -> dict[str, Any]:
             "averageObjectSizeBytes": average_object_size,
             "checksumValidated": checksum_stats.get("validated_success", 0),
             "errorCount": failures,
-            "retryCount": int(totals['retryCount']) if totals else sum(int(item.get('retryCount') or 0) for item in history),
+            "retryCount": retry_count,
             "dataMode": 'memory' if config.get('inMemoryData', True) else 'file',
             "dataCacheMb": max(0, int(config.get('dataCacheMb') or 0)),
             "checksumAlgorithm": config.get('checksumAlgorithm') or 'sha256',
@@ -4946,12 +5196,31 @@ def _benchmark_accumulate(totals, row):
     totals['checksumStats'][checksum] = totals['checksumStats'].get(checksum, 0) + count
 
 
+def _benchmark_csv_row_tuple(row):
+    return (
+        row.get('sequence', ''),
+        row.get('timestamp', ''),
+        row.get('elapsedMs', ''),
+        row.get('second', ''),
+        row.get('operation', ''),
+        row.get('operationCount', ''),
+        row.get('latencyMs', ''),
+        row.get('sizeBytes', ''),
+        row.get('bytesTransferred', ''),
+        'true' if row.get('success', True) else 'false',
+        row.get('checksumState', ''),
+        row.get('retryCount', ''),
+        row.get('errorCode', ''),
+        row.get('key', ''),
+    )
+
+
 def _benchmark_write_csv_rows(output, rows, header=False):
-    writer = csv.DictWriter(output, fieldnames=_BENCHMARK_CSV_FIELDS, extrasaction='ignore')
+    writer = csv.writer(output)
     if header:
-        writer.writeheader()
+        writer.writerow(_BENCHMARK_CSV_FIELDS)
     for row in rows:
-        writer.writerow({**row, 'success': 'true' if row.get('success', True) else 'false'})
+        writer.writerow(_benchmark_csv_row_tuple(row))
 
 
 def _prepare_benchmark_history(state):
@@ -4983,11 +5252,17 @@ def _append_benchmark_history(state, rows):
         row['sequence'] = totals['records']
     # Append every measured row before a bounded state checkpoint can drop it.
     # CSV quoting preserves keys containing commas, quotes or line breaks.
-    with Path(state['config']['csvOutputPath']).open('a', encoding='utf-8', newline='') as output:
-        _benchmark_write_csv_rows(output, rows)
-    state['history'].extend(rows)
-    if len(state['history']) > _BENCHMARK_HISTORY_LIMIT:
-        del state['history'][:-_BENCHMARK_HISTORY_LIMIT]
+    csv_path = state['config']['csvOutputPath']
+    owner = _BENCHMARKS.get(state.get('id'))
+    if owner is not None and owner.state is state and owner._write_csv_rows(csv_path, rows):
+        pass
+    else:
+        with Path(csv_path).open('a', encoding='utf-8', newline='') as output:
+            _benchmark_write_csv_rows(output, rows)
+    history = state['history']
+    history.extend(rows)
+    if len(history) > _BENCHMARK_HISTORY_LIMIT:
+        del history[:-_BENCHMARK_HISTORY_LIMIT]
     state['processedCount'] = totals['operationCount']
 
 
@@ -5049,6 +5324,27 @@ class _BenchmarkPayloadStore:
         self.cache = OrderedDict()
         self.bytes = 0
         self.lock = threading.RLock()
+        self._fixed_digests: dict[tuple[str, int], bytes] = {}
+
+    def expected_fixed_digest(self, algorithm: str, size: int) -> bytes:
+        norm = str(algorithm or 'sha256').lower().replace('-', '')
+        cache_key = (norm, size)
+        cached = self._fixed_digests.get(cache_key)
+        if cached is not None:
+            return cached
+        digest = _benchmark_digest(norm)
+        with self.lock:
+            existing = self.cache.get(('', '', size))
+        if existing is not None:
+            digest.update(existing)
+        else:
+            for block in _benchmark_payload_chunks('', '', size, False):
+                digest.update(block)
+        result = digest.digest()
+        with self.lock:
+            if len(self._fixed_digests) < 64:
+                self._fixed_digests[cache_key] = result
+        return result
 
     @contextmanager
     def body(self, run_id, key, size, random_data):
@@ -5063,7 +5359,7 @@ class _BenchmarkPayloadStore:
                         self.bytes -= len(old)
                     self.cache[identity] = data
                     self.bytes += size
-                else:
+                elif len(self.cache) > 1:
                     self.cache.move_to_end(identity)
             yield data
             return
@@ -5129,35 +5425,77 @@ def _benchmark_digest(algorithm):
     return hashlib.new(algorithm)
 
 
+_BENCHMARK_OP_NAMES = {
+    'put_object': 'PUT',
+    'get_object': 'GET',
+    'delete_object': 'DELETE',
+    'delete_objects': 'DELETE',
+}
+
+
 class _BenchmarkMeteredClient:
+    __slots__ = ('client', 'state', '_put_object', '_get_object', '_delete_object', '_delete_objects')
+
     def __init__(self, client, state):
         self.client, self.state = client, state
+        self._put_object = getattr(client, 'put_object', None)
+        self._get_object = getattr(client, 'get_object', None)
+        self._delete_object = getattr(client, 'delete_object', None)
+        self._delete_objects = getattr(client, 'delete_objects', None)
+
+    def _invoke(self, op_label, target, kwargs):
+        body = kwargs.get('Body')
+        self.state['_operationContext'] = {
+            'operation': op_label,
+            'key': kwargs.get('Key', ''),
+            'sizeBytes': len(body) if body is not None else 0,
+        }
+        try:
+            result = target(**kwargs)
+        except Exception as error:
+            response = getattr(error, 'response', None)
+            if isinstance(response, dict):
+                retries = (response.get('ResponseMetadata') or {}).get('RetryAttempts')
+                if retries:
+                    self.state['_retryCount'] += int(retries)
+            raise
+        if isinstance(result, dict):
+            retries = (result.get('ResponseMetadata') or {}).get('RetryAttempts')
+            if retries:
+                self.state['_retryCount'] += int(retries)
+        return result
+
+    def put_object(self, **kwargs):
+        return self._invoke('PUT', self._put_object or self.client.put_object, kwargs)
+
+    def get_object(self, **kwargs):
+        return self._invoke('GET', self._get_object or self.client.get_object, kwargs)
+
+    def delete_object(self, **kwargs):
+        return self._invoke('DELETE', self._delete_object or self.client.delete_object, kwargs)
+
+    def delete_objects(self, **kwargs):
+        return self._invoke('DELETE', self._delete_objects or self.client.delete_objects, kwargs)
 
     def __getattr__(self, name):
         target = getattr(self.client, name)
+        op_label = _BENCHMARK_OP_NAMES.get(name, name)
         def call(**kwargs):
-            self.state['_operationContext'] = {'operation': {'put_object': 'PUT', 'get_object': 'GET', 'delete_object': 'DELETE', 'delete_objects': 'DELETE'}.get(name, name),
-                                                'key': kwargs.get('Key', ''), 'sizeBytes': len(kwargs.get('Body', b''))}
-            try:
-                result = target(**kwargs)
-            except Exception as error:
-                response = getattr(error, 'response', {})
-                self.state['_retryCount'] += int((response.get('ResponseMetadata') or {}).get('RetryAttempts') or 0)
-                raise
-            if isinstance(result, dict):
-                self.state['_retryCount'] += int((result.get('ResponseMetadata') or {}).get('RetryAttempts') or 0)
-            return result
+            return self._invoke(op_label, target, kwargs)
         return call
 
 
-def _run_benchmark_operation(state, client):
+def _run_benchmark_operation(state, client, metered_client=None, active_index_map=None, payload_store=None, defer_owner_clock=False):
     state['_retryCount'] = 0
     started = time.perf_counter()
-    previous = len(state.get('history') or [])
+    history = state.get('history')
+    previous = len(history) if history is not None else 0
+    metered = metered_client if metered_client is not None else _BenchmarkMeteredClient(client, state)
     try:
-        _run_benchmark_operation_impl(state, _BenchmarkMeteredClient(client, state))
+        _run_benchmark_operation_impl(state, metered, active_index_map=active_index_map, payload_store=payload_store)
     except Exception as error:
-        if len(state.get('history') or []) == previous:
+        current_history = state.get('history')
+        if (len(current_history) if current_history is not None else 0) == previous:
             state.setdefault('history', []).append({
                 **state.get('_operationContext', {'operation': 'UNKNOWN', 'key': '', 'sizeBytes': 0}),
                 'timestamp': _now_iso(), 'second': int(state.get('activeElapsedSeconds') or 0) + 1,
@@ -5168,26 +5506,39 @@ def _run_benchmark_operation(state, client):
     finally:
         # Checksum validation records the completed GET before raising. Meter
         # that existing failure record too, without adding a second operation.
-        if len(state.get('history') or []) > previous:
-            record = state['history'][-1]
+        current_history = state.get('history')
+        if current_history is not None and len(current_history) > previous:
+            record = current_history[-1]
             record['retryCount'] = state['_retryCount']
-            owner = _BENCHMARKS.get(state.get('id'))
-            if owner:
-                with owner.lock:
-                    completed_elapsed = owner.elapsed()
-            else:
-                completed_elapsed = max(0, float(state.get('activeElapsedSeconds') or 0)) + max(0, time.perf_counter() - started)
-            record['elapsedMs'] = completed_elapsed * 1000
-            record['second'] = int(completed_elapsed) + 1
-            record['timestamp'] = _now_iso()
+            if not defer_owner_clock:
+                owner = _BENCHMARKS.get(state.get('id'))
+                if owner:
+                    with owner.lock:
+                        completed_elapsed = owner.elapsed()
+                else:
+                    completed_elapsed = max(0, float(state.get('activeElapsedSeconds') or 0)) + max(0, time.perf_counter() - started)
+                record['elapsedMs'] = completed_elapsed * 1000
+                record['second'] = int(completed_elapsed) + 1
+                record['timestamp'] = _now_iso()
         state.pop('_operationContext', None)
         state.pop('_retryCount', None)
 
 
-def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
-    config = dict(state.get("config") or {})
-    active_objects = [dict(item) for item in state.get("activeObjects", [])]
-    history = [dict(item) for item in state.get("history", [])]
+def _run_benchmark_operation_impl(
+    state: dict[str, Any],
+    client: Any,
+    active_index_map: dict[str, dict[str, Any]] | None = None,
+    payload_store: _BenchmarkPayloadStore | None = None,
+) -> None:
+    config = state.get("config") or {}
+    active_objects = state.get("activeObjects")
+    if active_objects is None:
+        active_objects = []
+        state["activeObjects"] = active_objects
+    history = state.get("history")
+    if history is None:
+        history = []
+        state["history"] = history
     operation = _benchmark_operation_for_index(state)
     size_list = _benchmark_size_list(config)
     next_size_index = int(state.get("nextSizeIndex", 0) or 0)
@@ -5196,6 +5547,9 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
     checksum_enabled = bool(config.get("validateChecksum", True))
     object_limit = max(int(config.get("objectCount", len(size_list) or 1) or 1), 1)
     active_index = int(state.get("nextActiveIndex", 0) or 0)
+    bucket_name = str(config.get("bucketName", ""))
+    random_data = bool(config.get('randomData', True))
+    reduced_logging = bool(config.get('reducedLogging'))
 
     if operation in {"GET", "DELETE"} and not active_objects:
         operation = "PUT"
@@ -5213,14 +5567,16 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
         else:
             key = f"{state['benchmarkPrefix']}obj-{next_object_index:06d}-{size_bytes}.bin"
             state["nextObjectIndex"] = next_object_index + 1
-        owner = _BENCHMARKS.get(state['id'])
-        store = owner.payload_store if owner else _BenchmarkPayloadStore(config)
-        with store.body(str(state['id']), key, size_bytes, bool(config.get('randomData', True))) as payload:
+        store = payload_store
+        if store is None:
+            owner = _BENCHMARKS.get(state['id'])
+            store = owner.payload_store if owner else _BenchmarkPayloadStore(config)
+        with store.body(str(state['id']), key, size_bytes, random_data) as payload:
             started_at = time.perf_counter()
-            client.put_object(Bucket=str(config.get("bucketName", "")), Key=key, Body=payload)
+            client.put_object(Bucket=bucket_name, Key=key, Body=payload)
             latency_ms = (time.perf_counter() - started_at) * 1000
             bytes_transferred = len(payload)
-        _benchmark_upsert_active_object(active_objects, key, size_bytes)
+        _benchmark_upsert_active_object(active_objects, key, size_bytes, active_index_map)
     elif operation == "GET":
         selected = active_objects[active_index % len(active_objects)]
         key = str(selected.get("key", ""))
@@ -5228,33 +5584,41 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
         state["nextActiveIndex"] = active_index + 1
         started_at = time.perf_counter()
         try:
-            response = client.get_object(Bucket=str(config.get("bucketName", "")), Key=key)
+            response = client.get_object(Bucket=bucket_name, Key=key)
         except Exception as error:  # noqa: BLE001
             if _is_missing_benchmark_key(error):
                 active_objects = [
                     item for item in active_objects if str(item.get("key", "")) != key
                 ]
                 state["activeObjects"] = active_objects
+                if active_index_map is not None:
+                    active_index_map.pop(key, None)
                 _append_benchmark_log(
                     state,
                     f"Skipped missing benchmark object {key}; rotating to the next object.",
                 )
-                _run_benchmark_operation_impl(state, client)
+                _run_benchmark_operation_impl(state, client, active_index_map=active_index_map, payload_store=payload_store)
                 return
             raise
-        digest = _benchmark_digest(config.get('checksumAlgorithm')) if checksum_enabled else None
+        algorithm = config.get('checksumAlgorithm')
+        digest = _benchmark_digest(algorithm) if checksum_enabled else None
         try:
-            for block in iter(lambda: response['Body'].read(1024**2), b''):
+            read_body = response['Body'].read
+            for block in iter(lambda: read_body(1024**2), b''):
                 bytes_transferred += len(block)
                 if digest is not None: digest.update(block)
         finally:
             response['Body'].close()
         latency_ms = (time.perf_counter() - started_at) * 1000
         if checksum_enabled:
-            expected = _benchmark_digest(config.get('checksumAlgorithm'))
-            for block in _benchmark_payload_chunks(str(state['id']), key, size_bytes, bool(config.get('randomData', True))):
-                expected.update(block)
-            checksum_state = 'validated_success' if bytes_transferred == size_bytes and digest.digest() == expected.digest() else 'validated_failure'
+            if not random_data and payload_store is not None:
+                expected_digest = payload_store.expected_fixed_digest(algorithm, size_bytes)
+            else:
+                expected = _benchmark_digest(algorithm)
+                for block in _benchmark_payload_chunks(str(state['id']), key, size_bytes, random_data):
+                    expected.update(block)
+                expected_digest = expected.digest()
+            checksum_state = 'validated_success' if bytes_transferred == size_bytes and digest.digest() == expected_digest else 'validated_failure'
     else:
         delete_batch_size = _benchmark_delete_batch_size(config, len(active_objects))
         selected_batch = [
@@ -5266,7 +5630,7 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
         started_at = time.perf_counter()
         if _benchmark_delete_mode(config) == "multi-object-post" and len(selected_keys) > 1:
             response = client.delete_objects(
-                Bucket=str(config.get("bucketName", "")),
+                Bucket=bucket_name,
                 Delete={"Objects": [{"Key": item} for item in selected_keys], "Quiet": False},
             )
             latency_ms = (time.perf_counter() - started_at) * 1000
@@ -5294,6 +5658,9 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
             active_objects = [
                 item for item in active_objects if str(item.get("key", "")) not in removed_keys
             ]
+            if active_index_map is not None:
+                for removed in removed_keys:
+                    active_index_map.pop(removed, None)
             if missing_keys:
                 _append_benchmark_log(
                     state,
@@ -5302,7 +5669,7 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
             operation_count = len(deleted_keys)
             if operation_count == 0:
                 state["activeObjects"] = active_objects
-                _run_benchmark_operation_impl(state, client)
+                _run_benchmark_operation_impl(state, client, active_index_map=active_index_map, payload_store=payload_store)
                 return
             first_key = next(iter(deleted_keys))
             key = (
@@ -5316,34 +5683,39 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
             key = str(selected.get("key", ""))
             size_bytes = int(selected.get("sizeBytes", size_bytes) or size_bytes)
             try:
-                client.delete_object(Bucket=str(config.get("bucketName", "")), Key=key)
+                client.delete_object(Bucket=bucket_name, Key=key)
             except Exception as error:  # noqa: BLE001
                 if _is_missing_benchmark_key(error):
                     active_objects = [
                         item for item in active_objects if str(item.get("key", "")) != key
                     ]
                     state["activeObjects"] = active_objects
+                    if active_index_map is not None:
+                        active_index_map.pop(key, None)
                     _append_benchmark_log(
                         state,
                         f"Skipped missing benchmark object {key}; rotating to the next object.",
                     )
-                    _run_benchmark_operation_impl(state, client)
+                    _run_benchmark_operation_impl(state, client, active_index_map=active_index_map, payload_store=payload_store)
                     return
                 raise
             latency_ms = (time.perf_counter() - started_at) * 1000
             active_objects = [
                 item for item in active_objects if str(item.get("key", "")) != key
             ]
+            if active_index_map is not None:
+                active_index_map.pop(key, None)
 
     elapsed_seconds = max(float(state.get("activeElapsedSeconds", 0.0) or 0.0), 0.0)
+    rounded_latency = round(latency_ms, 1)
     history.append(
         {
-            "timestamp": _now_iso(),
+            "timestamp": "",
             "second": max(int(elapsed_seconds), 0) + 1,
             "operation": operation,
             "key": key,
             "sizeBytes": size_bytes,
-            "latencyMs": round(latency_ms, 1),
+            "latencyMs": rounded_latency,
             "bytesTransferred": bytes_transferred,
             "success": checksum_state != 'validated_failure',
             "checksumState": checksum_state,
@@ -5352,36 +5724,44 @@ def _run_benchmark_operation_impl(state: dict[str, Any], client: Any) -> None:
     )
     state["activeObjects"] = active_objects
     state["history"] = history
-    state["processedCount"] = sum(_benchmark_operation_count(item) for item in history)
-    if operation == "DELETE" and operation_count > 1:
-        _append_benchmark_log(
-            state,
-            f"DELETE POST removed {operation_count} object(s) in {round(latency_ms, 1)} ms.",
-            routine=True,
-        )
-    else:
-        _append_benchmark_log(
-            state,
-            f"{operation} {key} completed in {round(latency_ms, 1)} ms.",
-            routine=True,
-        )
+    state["processedCount"] = (
+        int(state.get("processedCount") or 0) + operation_count
+        if len(history) == 1 and not state.get("processedCount")
+        else sum(_benchmark_operation_count(item) for item in history)
+    )
+    if not reduced_logging:
+        if operation == "DELETE" and operation_count > 1:
+            _append_benchmark_log(
+                state,
+                f"DELETE POST removed {operation_count} object(s) in {rounded_latency} ms.",
+                routine=True,
+            )
+        else:
+            _append_benchmark_log(
+                state,
+                f"{operation} {key} completed in {rounded_latency} ms.",
+                routine=True,
+            )
     if checksum_state == 'validated_failure':
         raise SidecarError('checksum_mismatch', 'Benchmark download checksum validation failed.')
 
 
-def _refresh_benchmark_snapshot(state: dict[str, Any]) -> None:
-    summary = _rebuild_benchmark_summary(state)
+def _refresh_benchmark_snapshot(
+    state: dict[str, Any],
+    prebuilt_timeline: list[dict[str, Any]] | None = None,
+) -> None:
+    summary = _rebuild_benchmark_summary(state, prebuilt_timeline=prebuilt_timeline)
     state["resultSummary"] = summary
-    history = [dict(item) for item in state.get("history", [])]
-    latency_values = [float(item.get("latencyMs", 0) or 0) for item in history]
-    state["averageLatencyMs"] = (
-        round(sum(latency_values) / max(len(latency_values), 1), 1)
-        if latency_values
-        else 0.0
-    )
     if state.get('historyTotals', {}).get('records'):
         totals = state['historyTotals']
         state['averageLatencyMs'] = round(totals['totalLatencyMs'] / totals['records'], 1)
+    else:
+        history = state.get("history") or []
+        state["averageLatencyMs"] = (
+            round(sum(float(item.get("latencyMs", 0) or 0) for item in history) / len(history), 1)
+            if history
+            else 0.0
+        )
     state["throughputOpsPerSecond"] = summary['detailMetrics']['averageOpsPerSecond']
 
 
@@ -5393,7 +5773,7 @@ _PROFILE_PUBLIC_FIELDS = {'id', 'name', 'endpointType', 'region', 'pathStyle', '
 def _public_benchmark(state):
     public = dict(state)
     public['profile'] = {k: v for k, v in (state.get('profile') or {}).items() if k in _PROFILE_PUBLIC_FIELDS}
-    return json.loads(json.dumps(_safe_diagnostics(public), default=_serialize_dt))
+    return _clone_json_safe(public)
 
 
 class _BenchmarkRun:
@@ -5412,12 +5792,52 @@ class _BenchmarkRun:
         # Monotonic anchors are process-local and never enter saved state.
         self.elapsed_base = max(0, float(state.get('activeElapsedSeconds') or 0))
         self.elapsed_anchor = time.monotonic() if state['status'] == 'running' else None
+        self._waiters = 0
+        self._persist_lock = threading.Lock()
+        self._persisting = False
+        self._snapshot_seq = 0
+        self._last_persisted_seq = 0
+        self._csv_handle = None
+        self._csv_writer = None
+        self._csv_path: str | None = None
+        self._timeline_lock = threading.Lock()
+        self._timeline_cache: list[dict[str, Any]] = []
+        self._timeline_first_seq: int | None = None
+        self._timeline_last_seq: int | None = None
+
+    def _write_csv_rows(self, csv_path: str, rows: list[dict[str, Any]]) -> bool:
+        if not csv_path:
+            return False
+        if self._csv_handle is None or self._csv_path != csv_path:
+            self._close_csv()
+            self._csv_handle = Path(csv_path).open('a', encoding='utf-8', newline='', buffering=65536)
+            self._csv_writer = csv.writer(self._csv_handle)
+            self._csv_path = csv_path
+        writer = self._csv_writer
+        for row in rows:
+            writer.writerow(_benchmark_csv_row_tuple(row))
+        return True
+
+    def _flush_csv(self) -> None:
+        if self._csv_handle is not None:
+            self._csv_handle.flush()
+
+    def _close_csv(self) -> None:
+        handle = self._csv_handle
+        self._csv_handle = None
+        self._csv_writer = None
+        self._csv_path = None
+        if handle is not None:
+            try:
+                handle.flush()
+            finally:
+                handle.close()
 
     def elapsed(self):
         return self.elapsed_base + (max(0, time.monotonic() - self.elapsed_anchor)
                                     if self.elapsed_anchor is not None else 0)
 
-    def update_clock(self):
+    def update_clock(self, now_iso: str | None = None):
         now = time.monotonic()
         if self.elapsed_anchor is not None:
             self.elapsed_base += max(0, now - self.elapsed_anchor)
@@ -5425,14 +5845,18 @@ class _BenchmarkRun:
         # active time until it drains. Idle paused time is excluded on resume.
         self.elapsed_anchor = now if self.state['status'] == 'running' or self.reserved else None
         self.state['activeElapsedSeconds'] = self.elapsed_base
-        self.state['lastUpdatedAt'] = _now_iso()
+        self.state['lastUpdatedAt'] = now_iso if now_iso is not None else _now_iso()
         return self.elapsed_base
 
     def start(self):
         profile = _benchmark_profile(self.profile, self.state['config'])
         self.client = _AzureBenchmarkClient(profile) if profile.endpoint_type == 'azureBlob' else _build_client(profile)
         self.profile = {}
-        workers = min(32, max(1, int(self.state['config'].get('concurrentThreads') or 1)))
+        config = self.state['config']
+        workers = min(32, max(1, int(config.get('concurrentThreads') or 1)))
+        if config.get('testMode') == 'operation-count':
+            remaining = max(1, int(config.get('operationCount') or 1000) - int(self.state.get('processedCount') or 0))
+            workers = min(workers, remaining)
         # Count every lane before starting any: a fast first worker can finish
         # while start() is still launching the remaining lanes.
         self.workers_remaining = workers
@@ -5441,94 +5865,237 @@ class _BenchmarkRun:
             self.threads.append(worker)
             worker.start()
 
-    def snapshot(self, persist=False):
+    def _capture_shallow_state(self, flush_csv: bool) -> tuple[int, dict[str, Any], bool]:
         with self.lock:
             self.update_clock()
-            _refresh_benchmark_snapshot(self.state)
-            public = _public_benchmark(self.state)
-            if persist:
-                _write_benchmark_state(public)
-                _persist_benchmark_outputs(public)
-            return public
+            if flush_csv:
+                self._flush_csv()
+            state = self.state
+            self._snapshot_seq += 1
+            seq = self._snapshot_seq
+            snap = dict(state)
+            snap['history'] = list(state.get('history') or ())
+            totals = state.get('historyTotals')
+            if totals is not None:
+                snap['historyTotals'] = {
+                    **totals,
+                    'operationsByType': dict(totals.get('operationsByType') or {}),
+                    'checksumStats': dict(totals.get('checksumStats') or {}),
+                }
+            snap['liveLog'] = list(state.get('liveLog') or ())
+            snap['activeObjects'] = list(state.get('activeObjects') or ())
+            is_terminal = state.get('status') in {'completed', 'stopped', 'failed'}
+            return seq, snap, is_terminal
+
+    def _build_cached_timeline(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not history:
+            return []
+        first_seq = history[0].get('sequence')
+        last_seq = history[-1].get('sequence')
+        if first_seq is None or last_seq is None:
+            return [_benchmark_timeline_entry(i, rec) for i, rec in enumerate(history, start=1)]
+        with self._timeline_lock:
+            cached = self._timeline_cache
+            if (
+                cached
+                and self._timeline_first_seq == first_seq
+                and len(history) >= len(cached)
+                and history[len(cached) - 1].get('sequence') == self._timeline_last_seq
+            ):
+                if len(history) > len(cached):
+                    start = len(cached)
+                    cached.extend(
+                        _benchmark_timeline_entry(idx, history[idx - 1])
+                        for idx in range(start + 1, len(history) + 1)
+                    )
+                    self._timeline_last_seq = last_seq
+                return list(cached)
+            rebuilt = [_benchmark_timeline_entry(i, rec) for i, rec in enumerate(history, start=1)]
+            self._timeline_cache = rebuilt
+            self._timeline_first_seq = first_seq
+            self._timeline_last_seq = last_seq
+            return list(rebuilt)
+
+    def _snapshot_impl(self, persist=False, persist_outputs=True):
+        seq, snap, is_terminal = self._capture_shallow_state(flush_csv=persist)
+        timeline = self._build_cached_timeline(snap['history'])
+        _refresh_benchmark_snapshot(snap, prebuilt_timeline=timeline)
+        public = _public_benchmark(snap)
+        with self.lock:
+            if seq == self._snapshot_seq or is_terminal:
+                self.state['resultSummary'] = public['resultSummary']
+                self.state['averageLatencyMs'] = public['averageLatencyMs']
+                self.state['throughputOpsPerSecond'] = public['throughputOpsPerSecond']
+        if persist:
+            with self._persist_lock:
+                if seq >= self._last_persisted_seq:
+                    _write_benchmark_state(public, already_public=True)
+                    if persist_outputs:
+                        _persist_benchmark_outputs(public)
+                    self._last_persisted_seq = seq
+        return public
+
+    def snapshot(self, persist=False):
+        return self._snapshot_impl(persist=persist, persist_outputs=True)
+
+    def _wait_condition(self, timeout: float) -> None:
+        self._waiters += 1
+        try:
+            self.condition.wait(timeout)
+        finally:
+            self._waiters -= 1
 
     def run(self, index):
-        lane = _public_benchmark(self.state)
-        lane['benchmarkPrefix'] += f'worker-{index}/'
+        with self.lock:
+            lane = {
+                'id': self.state['id'],
+                'config': dict(self.state['config']),
+                'benchmarkPrefix': f"{self.state['benchmarkPrefix']}worker-{index}/",
+                'activeObjects': [dict(item) for item in self.state.get('activeObjects') or ()],
+                'history': [],
+                'processedCount': int(self.state.get('processedCount') or 0),
+                'nextObjectIndex': int(self.state.get('nextObjectIndex') or 0),
+                'nextActiveIndex': int(self.state.get('nextActiveIndex') or 0),
+                'nextSizeIndex': int(self.state.get('nextSizeIndex') or 0),
+                'activeElapsedSeconds': float(self.state.get('activeElapsedSeconds') or 0.0),
+                'liveLog': [],
+            }
+        active_index_map = {str(item.get('key', '')): item for item in lane['activeObjects']}
         try:
             client = self.client
+            metered_client = _BenchmarkMeteredClient(client, lane)
+            payload_store = self.payload_store
+            config = self.state['config']
+            operation_mode = config.get('testMode') == 'operation-count'
+            target_ops = int(config.get('operationCount') or 1000)
+            target_duration = max(1, int(config.get('durationSeconds') or 60))
+            reduced_logging = bool(config.get('reducedLogging'))
+            write_only = str(config.get('workloadType', 'mixed')) == 'write-only'
             while True:
-                self.wake.wait(0.25)
+                if not self.wake.is_set():
+                    self.wake.wait(0.25)
+                should_complete_snapshot = False
                 with self.lock:
                     state = self.state
-                    if state['status'] in {'completed', 'stopped', 'failed'}: return
-                    if state['status'] == 'paused': continue
+                    status = state['status']
+                    if status in {'completed', 'stopped', 'failed'}:
+                        return
+                    if status == 'paused':
+                        continue
                     elapsed = self.update_clock()
-                    config = state['config']
-                    operation_mode = config.get('testMode') == 'operation-count'
-                    remaining = max(0, int(config.get('operationCount') or 1000) - state['processedCount'] - self.reserved) if operation_mode else 1000
-                    expired = not operation_mode and elapsed >= max(1, int(config.get('durationSeconds') or 60))
+                    remaining = max(0, target_ops - state['processedCount'] - self.reserved) if operation_mode else 1000
+                    expired = not operation_mode and elapsed >= target_duration
                     if expired and self.reserved:
-                        self.condition.wait(0.1)
+                        self._wait_condition(0.1)
                         continue
                     if expired or (remaining == 0 and self.reserved == 0):
                         state['status'] = 'completed'
                         state['completedAt'] = _now_iso()
                         state['activeElapsedSeconds'] = elapsed
-                        self.snapshot(persist=True)
-                        return
-                    if remaining == 0:
-                        self.condition.wait(0.1)
+                        should_complete_snapshot = True
+                    elif remaining == 0:
+                        self._wait_condition(0.1)
                         continue
-                    reserve = min(remaining, _benchmark_delete_batch_size(config, len(lane.get('activeObjects', [])))) if _benchmark_operation_for_index(lane) == 'DELETE' else 1
-                    self.reserved += reserve
-                    lane['config']['operationBudget'] = reserve
-                    lane['activeElapsedSeconds'] = elapsed
-                    lane['history'] = []
+                    else:
+                        if write_only:
+                            reserve = 1
+                        else:
+                            reserve = min(remaining, _benchmark_delete_batch_size(config, len(lane['activeObjects']))) if _benchmark_operation_for_index(lane) == 'DELETE' else 1
+                        self.reserved += reserve
+                        lane['config']['operationBudget'] = reserve
+                        lane['activeElapsedSeconds'] = elapsed
+                        lane['history'] = []
+                        if not reduced_logging:
+                            lane['liveLog'] = []
+                if should_complete_snapshot:
+                    self.snapshot(persist=True)
+                    return
                 try:
-                    _run_benchmark_operation(lane, client)
+                    _run_benchmark_operation(
+                        lane,
+                        client,
+                        metered_client=metered_client,
+                        active_index_map=active_index_map,
+                        payload_store=payload_store,
+                        defer_owner_clock=True,
+                    )
                 except BaseException:
+                    now_iso = _now_iso()
                     with self.lock:
                         self.reserved -= reserve
-                        self.update_clock()
+                        completed_elapsed = self.update_clock(now_iso=now_iso)
+                        for rec in lane['history']:
+                            rec['elapsedMs'] = completed_elapsed * 1000
+                            rec['second'] = int(completed_elapsed) + 1
+                            rec['timestamp'] = now_iso
                         _append_benchmark_history(state, lane['history'])
-                        self.condition.notify_all()
+                        if self._waiters > 0:
+                            self.condition.notify_all()
                     raise
+                now_iso = _now_iso()
+                do_periodic_persist = False
                 with self.lock:
                     self.reserved -= reserve
-                    self.update_clock()
-                    self.condition.notify_all()
+                    completed_elapsed = self.update_clock(now_iso=now_iso)
+                    for rec in lane['history']:
+                        rec['elapsedMs'] = completed_elapsed * 1000
+                        rec['second'] = int(completed_elapsed) + 1
+                        rec['timestamp'] = now_iso
+                    if self._waiters > 0:
+                        self.condition.notify_all()
                     _append_benchmark_history(state, lane['history'])
                     lane['processedCount'] = state['processedCount']
-                    if lane.get('liveLog') and not config.get('reducedLogging'): _append_benchmark_log(state, lane['liveLog'][-1])
-                    if time.monotonic() - self.last_persisted >= 0.5:
-                        self.last_persisted = time.monotonic()
-                        self.snapshot(persist=True)
+                    if not reduced_logging and lane.get('liveLog'):
+                        _append_benchmark_log(state, lane['liveLog'][-1])
+                    now_mono = time.monotonic()
+                    if not self._persisting and now_mono - self.last_persisted >= 0.5:
+                        self.last_persisted = now_mono
+                        self._persisting = True
+                        do_periodic_persist = True
+                if do_periodic_persist:
+                    try:
+                        self._snapshot_impl(persist=True, persist_outputs=False)
+                    finally:
+                        with self.lock:
+                            self._persisting = False
         except Exception as error:
             with self.lock:
-                if self.state['status'] != 'stopped': self.state['status'] = 'failed'
+                if self.state['status'] != 'stopped':
+                    self.state['status'] = 'failed'
                 self.state['completedAt'] = _now_iso()
                 # Do not serialize exception text; authentication errors can embed tokens.
                 _append_benchmark_log(self.state, f'Benchmark failed ({_map_exception(error).code}).')
-                self.snapshot(persist=True)
+            self.snapshot(persist=True)
         finally:
+            should_finalize = False
             with self.lock:
                 self.workers_remaining -= 1
                 if self.workers_remaining == 0 and self.state['status'] in {'completed', 'stopped', 'failed'}:
-                    try:
-                        # Stop/failure may precede other in-flight completions.
-                        # Persist their final accounting before dropping ownership.
-                        self.snapshot(persist=True)
-                    finally:
+                    should_finalize = True
+            if should_finalize:
+                try:
+                    # Stop/failure may precede other in-flight completions.
+                    # Persist their final accounting before dropping ownership.
+                    self.snapshot(persist=True)
+                finally:
+                    with self.lock:
+                        self._close_csv()
+                        with self._timeline_lock:
+                            self._timeline_cache.clear()
+                            self._timeline_first_seq = None
+                            self._timeline_last_seq = None
                         self.profile = {}
-                        with self.payload_store.lock:
-                            self.payload_store.cache.clear()
-                            self.payload_store.bytes = 0
-                        self.payload_store = None
+                        if self.payload_store is not None:
+                            with self.payload_store.lock:
+                                self.payload_store.cache.clear()
+                                self.payload_store.bytes = 0
+                                self.payload_store._fixed_digests.clear()
+                            self.payload_store = None
                         # SDK clients can be shared by the process client cache.
                         self.client = None
-                        with _BENCHMARKS_LOCK:
-                            if _BENCHMARKS.get(self.state['id']) is self:
-                                del _BENCHMARKS[self.state['id']]
+                    with _BENCHMARKS_LOCK:
+                        if _BENCHMARKS.get(self.state['id']) is self:
+                            del _BENCHMARKS[self.state['id']]
 
 
 def _materialize_benchmark_state(state):
@@ -5600,14 +6167,20 @@ def _benchmark_control(params, status):
             _write_benchmark_state(state)
             return _public_benchmark(state)
     with run.lock:
-        if run.state['status'] in {'completed', 'failed', 'stopped'}: return run.snapshot()
-        run.update_clock()
-        run.state['status'] = status
-        run.state['lastUpdatedAt'] = _now_iso()
-        if status == 'paused': run.wake.clear()
-        else: run.wake.set()
-        if status == 'stopped': run.state['completedAt'] = _now_iso()
-        return run.snapshot(persist=True)
+        if run.state['status'] in {'completed', 'failed', 'stopped'}:
+            persist_control = False
+        else:
+            run.update_clock()
+            run.state['status'] = status
+            run.state['lastUpdatedAt'] = _now_iso()
+            if status == 'paused':
+                run.wake.clear()
+            else:
+                run.wake.set()
+            if status == 'stopped':
+                run.state['completedAt'] = _now_iso()
+            persist_control = True
+    return run.snapshot(persist=persist_control)
 
 
 def _pause_benchmark(params): return _benchmark_control(params, 'paused')
@@ -5616,6 +6189,12 @@ def _stop_benchmark(params): return _benchmark_control(params, 'stopped')
 
 
 def _export_benchmark_results(params):
+    run_id = str(params.get('runId') or '')
+    with _BENCHMARKS_LOCK:
+        active = _BENCHMARKS.get(run_id)
+    if active is not None:
+        with active.lock:
+            active._flush_csv()
     state = _get_benchmark_status(params)
     _persist_benchmark_outputs(state)
     format_name = str(params.get('format') or 'csv')

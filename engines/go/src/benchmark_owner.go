@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,10 +16,17 @@ type benchmarkOwner struct {
 	state               map[string]interface{}
 	controlMu           sync.Mutex
 	published           map[string]interface{}
+	publishedJSON       json.RawMessage
 	publishedCheckpoint time.Time
 	publishedStatus     string
 	pendingAction       string
 	pendingProfile      map[string]interface{}
+	pendingFlag         atomic.Bool
+	exportWaiters       atomic.Int32
+}
+
+func (owner *benchmarkOwner) hasPendingControl() bool {
+	return owner != nil && (owner.pendingFlag.Load() || owner.exportWaiters.Load() > 0)
 }
 
 func (owner *benchmarkOwner) publish() {
@@ -30,8 +39,70 @@ func (owner *benchmarkOwner) publish() {
 	if owner.published != nil && owner.publishedCheckpoint.Equal(checkpoint) && owner.publishedStatus == status {
 		return
 	}
+	if safe, ok := owner.state["_benchmarkPublishedSafe"].(map[string]interface{}); ok && safe != nil {
+		if safeAt, ok := owner.state["_benchmarkPublishedSafeAt"].(time.Time); ok && safeAt.Equal(checkpoint) && asString(safe["status"]) == status {
+			owner.published = safe
+			if raw, ok := owner.state["_benchmarkPublishedJSON"].(json.RawMessage); ok && len(raw) > 0 {
+				owner.publishedJSON = raw
+			} else {
+				owner.publishedJSON = nil
+			}
+			delete(owner.state, "_benchmarkPublishedSafe")
+			delete(owner.state, "_benchmarkPublishedJSON")
+			delete(owner.state, "_benchmarkPublishedSafeAt")
+			owner.publishedCheckpoint, owner.publishedStatus = checkpoint, status
+			return
+		}
+	}
 	owner.published = benchmarkSnapshot(owner.state)
+	owner.publishedJSON = nil
 	owner.publishedCheckpoint, owner.publishedStatus = checkpoint, status
+}
+
+// benchmarkStatusRawJSON returns the pre-marshaled safe snapshot JSON for
+// read-only getBenchmarkStatus polls over stdio without re-marshaling unchanged
+// multi-megabyte histories between 250ms checkpoints.
+func benchmarkStatusRawJSON(params map[string]interface{}) (json.RawMessage, bool) {
+	// Non-S3 and invalid profiles must take the normal provider dispatch path.
+	profile := asMap(params["profile"])
+	if validateEndpointType(asString(profile["endpointType"])) != nil || isGCSProfilePayload(profile) || isAzureProfilePayload(profile) {
+		return nil, false
+	}
+	id := asString(params["runId"])
+	if id == "" {
+		return nil, false
+	}
+	benchmarkOwners.Lock()
+	owner := benchmarkOwners.items[id]
+	benchmarkOwners.Unlock()
+	if owner == nil {
+		return nil, false
+	}
+	if !owner.mu.TryLock() {
+		owner.controlMu.Lock()
+		raw := owner.publishedJSON
+		pending := owner.pendingAction
+		owner.controlMu.Unlock()
+		if pending == "" && len(raw) > 0 {
+			return raw, true
+		}
+		return nil, false
+	}
+	status := asString(owner.state["status"])
+	if status == "completed" || status == "stopped" || status == "failed" {
+		owner.controlMu.Lock()
+		raw := owner.publishedJSON
+		pubStatus := owner.publishedStatus
+		pending := owner.pendingAction
+		owner.controlMu.Unlock()
+		owner.mu.Unlock()
+		if pending == "" && pubStatus == status && len(raw) > 0 {
+			return raw, true
+		}
+		return nil, false
+	}
+	owner.mu.Unlock()
+	return nil, false
 }
 
 // Acknowledgement is independent of network completion. Pause/stop are graceful:
@@ -39,12 +110,16 @@ func (owner *benchmarkOwner) publish() {
 func (owner *benchmarkOwner) acknowledge(params map[string]interface{}, action string) map[string]interface{} {
 	owner.controlMu.Lock()
 	defer owner.controlMu.Unlock()
-	snapshot := benchmarkSnapshot(owner.published)
+	snapshot := maps.Clone(owner.published)
+	if snapshot == nil {
+		snapshot = map[string]interface{}{}
+	}
 	status := asString(snapshot["status"])
 	if action != "status" && status != "completed" && status != "failed" && status != "stopped" {
 		if owner.pendingAction != "stopped" {
 			owner.pendingAction = action
 			owner.pendingProfile = asMap(params["profile"])
+			owner.pendingFlag.Store(true)
 		}
 	}
 	if owner.pendingAction != "" {
@@ -58,6 +133,7 @@ func (owner *benchmarkOwner) applyPending() error {
 	action, p := owner.pendingAction, owner.pendingProfile
 	owner.pendingAction = ""
 	owner.pendingProfile = nil
+	owner.pendingFlag.Store(false)
 	owner.controlMu.Unlock()
 	status := asString(owner.state["status"])
 	if action == "" || status == "completed" || status == "failed" || status == "stopped" {
@@ -69,6 +145,7 @@ func (owner *benchmarkOwner) applyPending() error {
 	}
 	if len(p) > 0 {
 		state["profile"] = p
+		delete(state, "_benchmarkExecutor")
 	}
 	state["status"] = action
 	state["lastUpdatedAt"] = serializeTimePtr(time.Now().UTC())
@@ -85,6 +162,77 @@ var benchmarkOwners = struct {
 	items map[string]*benchmarkOwner
 }{items: map[string]*benchmarkOwner{}}
 
+func benchmarkSafeValue(value interface{}) interface{} {
+	switch v := value.(type) {
+	case nil, string, bool, int, int32, int64, uint, uint32, uint64, float32, float64, json.Number:
+		return value
+	case map[string]interface{}:
+		if v == nil {
+			return (map[string]interface{})(nil)
+		}
+		out := make(map[string]interface{}, len(v))
+		for k, item := range v {
+			if encryptionSecretField(k) {
+				out[k] = "[redacted]"
+			} else {
+				out[k] = benchmarkSafeValue(item)
+			}
+		}
+		return out
+	case map[string]string:
+		if v == nil {
+			return (map[string]string)(nil)
+		}
+		out := make(map[string]string, len(v))
+		for k, item := range v {
+			if encryptionSecretField(k) {
+				out[k] = "[redacted]"
+			} else {
+				out[k] = item
+			}
+		}
+		return out
+	case []interface{}:
+		if v == nil {
+			return ([]interface{})(nil)
+		}
+		out := make([]interface{}, len(v))
+		for i, item := range v {
+			out[i] = benchmarkSafeValue(item)
+		}
+		return out
+	case []map[string]interface{}:
+		if v == nil {
+			return ([]map[string]interface{})(nil)
+		}
+		out := make([]map[string]interface{}, len(v))
+		for i, item := range v {
+			if item == nil {
+				continue
+			}
+			m := make(map[string]interface{}, len(item))
+			for k, val := range item {
+				if encryptionSecretField(k) {
+					m[k] = "[redacted]"
+				} else {
+					m[k] = benchmarkSafeValue(val)
+				}
+			}
+			out[i] = m
+		}
+		return out
+	case []string:
+		if v == nil {
+			return ([]string)(nil)
+		}
+		out := make([]string, len(v))
+		copy(out, v)
+		return out
+	default:
+		return redactEncryptionFields(value)
+	}
+}
+
 func benchmarkSafeState(state map[string]interface{}) map[string]interface{} {
 	safe := make(map[string]interface{}, len(state))
 	for key, value := range state {
@@ -92,7 +240,7 @@ func benchmarkSafeState(state map[string]interface{}) map[string]interface{} {
 			if encryptionSecretField(key) {
 				safe[key] = "[redacted]"
 			} else {
-				safe[key] = redactEncryptionFields(value)
+				safe[key] = benchmarkSafeValue(value)
 			}
 		}
 	}
@@ -100,10 +248,7 @@ func benchmarkSafeState(state map[string]interface{}) map[string]interface{} {
 }
 
 func benchmarkSnapshot(state map[string]interface{}) map[string]interface{} {
-	data, _ := json.Marshal(benchmarkSafeState(state))
-	var cloned map[string]interface{}
-	_ = json.Unmarshal(data, &cloned)
-	return cloned
+	return benchmarkSafeState(state)
 }
 
 const benchmarkCheckpointInterval = 250 * time.Millisecond
@@ -121,22 +266,30 @@ func checkpointBenchmarkState(state map[string]interface{}, force bool) error {
 	refreshBenchmarkSnapshot(state)
 	outputErr := persistBenchmarkOutputs(state)
 	// Keep recoverable state current even if an optional output path fails.
-	stateErr := writeBenchmarkState(state)
+	safe := benchmarkSafeState(state)
+	data, stateErr := writeBenchmarkSafeState(asString(state["id"]), safe)
 	if outputErr != nil {
 		return outputErr
 	}
 	if stateErr != nil {
 		return stateErr
 	}
-	state["_benchmarkCheckpoint"] = time.Now()
+	now := time.Now()
+	state["_benchmarkCheckpoint"] = now
+	state["_benchmarkPublishedSafe"] = safe
+	state["_benchmarkPublishedJSON"] = json.RawMessage(data)
+	state["_benchmarkPublishedSafeAt"] = now
 	return nil
 }
 
 func registerBenchmarkOwner(state map[string]interface{}) map[string]interface{} {
 	state["_benchmarkClock"] = time.Now()
 	owner := &benchmarkOwner{state: state}
+	state["_benchmarkOwner"] = owner
 	owner.publish()
-	snapshot := benchmarkSnapshot(state)
+	owner.controlMu.Lock()
+	snapshot := maps.Clone(owner.published)
+	owner.controlMu.Unlock()
 	benchmarkOwners.Lock()
 	// Completed states remain on disk; retain at most 32 process-owned run objects.
 	if len(benchmarkOwners.items) >= 32 {
@@ -165,7 +318,13 @@ func registerBenchmarkOwner(state map[string]interface{}) map[string]interface{}
 				delete(state, "profile")
 				delete(state, "_benchmarkPayloadStore")
 				delete(state, "_benchmarkCounters")
+				delete(state, "_benchmarkOwner")
+				delete(state, "_benchmarkExecutor")
+				delete(state, "_benchmarkActiveIndex")
 				owner.publish()
+				delete(state, "_benchmarkPublishedSafe")
+				delete(state, "_benchmarkPublishedJSON")
+				delete(state, "_benchmarkPublishedSafeAt")
 				owner.mu.Unlock()
 				return
 			}
@@ -234,7 +393,11 @@ func benchmarkOwnedControl(params map[string]interface{}, action string) (map[st
 		return owner.acknowledge(params, action), nil
 	}
 	if action == "export" {
+		// Yield the continuous worker pool so an export can checkpoint a live
+		// run without waiting for its full duration.
+		owner.exportWaiters.Add(1)
 		owner.mu.Lock()
+		owner.exportWaiters.Add(-1)
 	}
 	defer owner.mu.Unlock()
 	defer owner.publish()
@@ -249,6 +412,7 @@ func benchmarkOwnedControl(params map[string]interface{}, action string) (map[st
 		}
 		if p := asMap(params["profile"]); len(p) > 0 {
 			state["profile"] = p
+			delete(state, "_benchmarkExecutor")
 		}
 		state["status"] = action
 		state["lastUpdatedAt"] = serializeTimePtr(time.Now().UTC())

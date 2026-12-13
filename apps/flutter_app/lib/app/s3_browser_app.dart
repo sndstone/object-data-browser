@@ -43,6 +43,33 @@ class S3BrowserApp extends StatefulWidget {
 
 class _S3BrowserAppState extends State<S3BrowserApp> {
   Timer? _benchmarkTimer;
+  Object? _railMetrics;
+  double _railWidth = 152;
+
+  double _expandedWidth(BuildContext context, List<WorkspaceTab> tabs) {
+    final scaler = MediaQuery.textScalerOf(context);
+    final style = Theme.of(context)
+        .textTheme
+        .labelLarge
+        ?.copyWith(fontSize: 12, fontWeight: FontWeight.w800);
+    final signature = (style, scaler, Directionality.of(context), tabs.length);
+    if (_railMetrics != signature) {
+      _railMetrics = signature;
+      _railWidth = 152;
+      for (final tab in tabs) {
+        final painter = TextPainter(
+            text: TextSpan(text: _tabLabel(tab), style: style),
+            textDirection: Directionality.of(context),
+            textScaler: scaler)
+          ..layout();
+        final required = painter.width.ceilToDouble() + 70;
+        if (required > _railWidth) _railWidth = required;
+        painter.dispose();
+      }
+    }
+    return _railWidth;
+  }
+
   Object? _themeKey;
   AppSettings? _appSettings;
   ThemeData? _cachedTheme;
@@ -229,8 +256,11 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
             final phone = sizeClass == WindowSizeClass.phone;
             final tablet = sizeClass == WindowSizeClass.tablet;
             final compact = phone || tablet;
-            final compactRail = sizeClass == WindowSizeClass.smallDesktop;
             final navTabs = _visibleNavTabs();
+            final expandedWidth = _expandedWidth(context, navTabs);
+            final compactRail = sizeClass == WindowSizeClass.smallDesktop ||
+                expandedWidth > 185 ||
+                MediaQuery.textScalerOf(context).scale(14) > 18;
             final activeTab = navTabs.contains(controller.activeTab)
                 ? controller.activeTab
                 : WorkspaceTab.browser;
@@ -325,7 +355,8 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
                     child: phone
                         ? KeyedSubtree(
                             key: const ValueKey('phone-navigation'),
-                            child: _buildBottomNav(controller, navTabs),
+                            child:
+                                _buildBottomNav(context, controller, navTabs),
                           )
                         : const SizedBox.shrink(
                             key: ValueKey('no-phone-navigation'),
@@ -348,7 +379,9 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
                                         controller.settings.enableAnimations,
                                     milliseconds: 220),
                                 curve: Curves.easeOutCubic,
-                                width: compact ? 0 : (compactRail ? 72 : 126),
+                                width: compact
+                                    ? 0
+                                    : (compactRail ? 72 : expandedWidth),
                                 child: ClipRect(
                                   child: compact
                                       ? const SizedBox.shrink()
@@ -475,6 +508,7 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
           const SizedBox(height: 42),
           ...navTabs.map(
             (tab) => _RailDestination(
+              jobs: tab == WorkspaceTab.tasks ? controller : null,
               index: navTabs.indexOf(tab),
               count: navTabs.length,
               selected: controller.activeTab == tab,
@@ -506,6 +540,14 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
             .map(
               (tab) => CompactSelectorOption(
                 value: tab,
+                badge: tab == WorkspaceTab.tasks
+                    ? _jobBadgeText(controller)
+                    : null,
+                badgeDescription: tab == WorkspaceTab.tasks
+                    ? _jobDescription(controller)
+                    : null,
+                hasError:
+                    tab == WorkspaceTab.tasks && controller.failedJobs > 0,
                 icon: _tabIcon(tab, selected: false),
                 label: _tabLabel(tab),
               ),
@@ -516,10 +558,16 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
   }
 
   Widget _buildBottomNav(
+    BuildContext context,
     AppController controller,
     List<WorkspaceTab> navTabs,
   ) {
+    final iconsOnly = MediaQuery.textScalerOf(context).scale(14) > 19;
     return NavigationBar(
+      labelBehavior: iconsOnly
+          ? NavigationDestinationLabelBehavior.alwaysHide
+          : NavigationDestinationLabelBehavior.alwaysShow,
+      height: iconsOnly ? 56 : 72,
       selectedIndex: navTabs.contains(controller.activeTab)
           ? navTabs.indexOf(controller.activeTab)
           : 0,
@@ -535,8 +583,10 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
               softWrap: false,
               overflow: TextOverflow.ellipsis,
               child: NavigationDestination(
-                icon: Icon(_tabIcon(tab, selected: false)),
-                selectedIcon: Icon(_tabIcon(tab, selected: true)),
+                icon: _jobIcon(
+                    controller, tab, Icon(_tabIcon(tab, selected: false))),
+                selectedIcon: _jobIcon(
+                    controller, tab, Icon(_tabIcon(tab, selected: true))),
                 label: _tabLabel(tab),
               ),
             ),
@@ -570,8 +620,34 @@ class _S3BrowserAppState extends State<S3BrowserApp> {
   }
 }
 
+String? _jobBadgeText(AppController c) => c.runningJobs > 0
+    ? (c.runningJobs > 99 ? '99+' : '${c.runningJobs}')
+    : c.failedJobs > 0
+        ? '!'
+        : null;
+
+String _jobDescription(AppController c) =>
+    '${c.runningJobs} running, ${c.failedJobs} failed';
+
+Widget _jobIcon(AppController controller, WorkspaceTab tab, Widget icon) {
+  if (tab != WorkspaceTab.tasks) return icon;
+  final text = _jobBadgeText(controller);
+  if (text == null) return icon;
+  return Builder(
+      builder: (context) => Badge(
+          backgroundColor: controller.failedJobs > 0
+              ? Theme.of(context).colorScheme.error
+              : Theme.of(context).colorScheme.primary,
+          textColor: controller.failedJobs > 0
+              ? Theme.of(context).colorScheme.onError
+              : Theme.of(context).colorScheme.onPrimary,
+          label: Text(text, semanticsLabel: _jobDescription(controller)),
+          child: icon));
+}
+
 class _RailDestination extends StatelessWidget {
   const _RailDestination({
+    required this.jobs,
     required this.selected,
     required this.icon,
     required this.selectedIcon,
@@ -582,6 +658,7 @@ class _RailDestination extends StatelessWidget {
     required this.count,
   });
 
+  final AppController? jobs;
   final int index, count;
   final bool selected;
   final IconData icon;
@@ -594,8 +671,13 @@ class _RailDestination extends StatelessWidget {
   Widget build(BuildContext context) {
     final rail = Theme.of(context).extension<AppRailTheme>()!;
     final textColor = rail.foreground;
+    final glyph =
+        Icon(selected ? selectedIcon : icon, color: textColor, size: 20);
+    final status = jobs != null && _jobBadgeText(jobs!) != null
+        ? ', ${_jobDescription(jobs!)}'
+        : '';
     return NavigationItem(
-        label: '$label, tab ${index + 1} of $count',
+        label: '$label, tab ${index + 1} of $count$status',
         selected: selected,
         onActivate: onTap,
         child: Padding(
@@ -616,11 +698,9 @@ class _RailDestination extends StatelessWidget {
                           : MainAxisAlignment.start,
                       children: [
                         SizedBox(width: collapsed ? 0 : 12),
-                        Icon(
-                          selected ? selectedIcon : icon,
-                          color: textColor,
-                          size: 20,
-                        ),
+                        jobs == null
+                            ? glyph
+                            : _jobIcon(jobs!, WorkspaceTab.tasks, glyph),
                         if (!collapsed) ...[
                           const SizedBox(width: 10),
                           Expanded(
@@ -663,6 +743,8 @@ class _AppHeader extends StatelessWidget {
     final theme = Theme.of(context);
     final desktopCompact = AppTheme.isDesktopPlatform(theme.platform);
     final desktopWide = !phone && !compact;
+    final largeText = MediaQuery.textScalerOf(context).scale(14) > 18;
+    final details = controller.selectedBucket?.name;
     final margin = EdgeInsets.fromLTRB(
       phone ? 8 : (desktopCompact ? 10 : 12),
       phone ? 6 : (desktopCompact ? 10 : 12),
@@ -692,7 +774,7 @@ class _AppHeader extends StatelessWidget {
         Expanded(
           child: phone
               ? Text(
-                  _phoneTitle(controller),
+                  _S3BrowserAppState._tabLabel(controller.activeTab),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.titleMedium
@@ -705,19 +787,57 @@ class _AppHeader extends StatelessWidget {
                     alignment: Alignment.centerLeft,
                     children: [...previous, if (current != null) current],
                   ),
-                  child: desktopWide
+                  child: (desktopWide &&
+                              controller.activeTab != WorkspaceTab.browser) ||
+                          controller.engines.isEmpty
                       ? _DesktopHeaderMark(controller: controller)
-                      : const SizedBox.shrink(),
+                      : LayoutBuilder(
+                          builder: (context, box) => Row(children: [
+                                Flexible(
+                                    child: Text(
+                                        _S3BrowserAppState._tabLabel(
+                                            controller.activeTab),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: theme.textTheme.titleMedium)),
+                                if (controller.activeTab ==
+                                        WorkspaceTab.browser &&
+                                    details != null &&
+                                    box.maxWidth > (largeText ? 340 : 240)) ...[
+                                  const Padding(
+                                      padding:
+                                          EdgeInsets.symmetric(horizontal: 8),
+                                      child:
+                                          Icon(Icons.chevron_right, size: 18)),
+                                  Flexible(
+                                      flex: 2,
+                                      child: Tooltip(
+                                          message: details,
+                                          child: TextButton.icon(
+                                              onPressed: () => controller
+                                                  .refreshObjects(prefix: ''),
+                                              icon: const Icon(
+                                                  Icons.inventory_2_outlined,
+                                                  size: 18),
+                                              label: Text(details,
+                                                  maxLines: 1,
+                                                  overflow:
+                                                      TextOverflow.ellipsis))))
+                                ]
+                              ])),
                 ),
         ),
         const SizedBox(width: 8),
         if (phone)
           Flexible(
+            flex: 2,
             child: _HeaderControlStrip(controller: controller, embedded: true),
           )
         else ...[
           SizedBox(
-            width: desktopCompact ? 430 : 500,
+            width: largeText
+                ? (MediaQuery.sizeOf(context).width - 264).clamp(430.0, 580.0)
+                : (desktopCompact ? 430 : 500),
             child: _HeaderControlStrip(controller: controller, embedded: true),
           ),
           const SizedBox(width: 12),
@@ -735,14 +855,6 @@ String _shortEngineLabel(AppController controller) {
   return (engine?.label ?? controller.activeEngineId)
       .replaceFirst(RegExp(r'\s+Engine$'), '');
 }
-
-String _phoneTitle(AppController controller) => switch (controller.activeTab) {
-      WorkspaceTab.browser => controller.selectedBucket?.name ?? 'Buckets',
-      WorkspaceTab.tasks => 'Jobs',
-      WorkspaceTab.eventLog => 'Event Log',
-      WorkspaceTab.settings => 'Settings',
-      WorkspaceTab.benchmark => 'Benchmark',
-    };
 
 class _DesktopHeaderMark extends StatelessWidget {
   const _DesktopHeaderMark({required this.controller});
@@ -767,11 +879,6 @@ class _DesktopHeaderMark extends StatelessWidget {
               spacing: 8,
               runSpacing: 6,
               children: [
-                _HeaderContextChip(
-                  label: 'Endpoint',
-                  value: controller.selectedProfile?.name ?? 'No connection',
-                  maxWidth: constraints.maxWidth,
-                ),
                 if (controller.selectedBucket != null)
                   _HeaderContextChip(
                     label: 'Bucket',
@@ -786,7 +893,7 @@ class _DesktopHeaderMark extends StatelessWidget {
         else
           Text(
             controller.activeTab == WorkspaceTab.tasks
-                ? 'Jobs · ${controller.tasksForView(BrowserTaskView.running).length} running, ${controller.tasksForView(BrowserTaskView.failed).length} failed'
+                ? 'Jobs · ${controller.runningJobs} running, ${controller.failedJobs} failed'
                 : controller.activeTab == WorkspaceTab.settings
                     ? 'Settings · ${controller.settingsSectionName}'
                     : controller.activeTab == WorkspaceTab.eventLog
@@ -950,7 +1057,8 @@ class _HeaderControlStrip extends StatelessWidget {
                       message:
                           '${controller.selectedProfile?.name ?? 'Choose connection'} · ${_shortEngineLabel(controller)}',
                       child: Text(
-                          '${controller.selectedProfile?.name ?? 'Choose connection'} · ${_shortEngineLabel(controller)}',
+                          controller.selectedProfile?.name ??
+                              'Choose connection',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis)),
                   onPressed: () => showModalBottomSheet<void>(
@@ -1038,18 +1146,22 @@ class _HeaderControlStrip extends StatelessWidget {
     required Widget child,
   }) {
     final theme = Theme.of(context);
+    final tight = MediaQuery.textScalerOf(context).scale(14) > 18 &&
+        MediaQuery.sizeOf(context).width < 820;
     return Row(children: [
-      Container(
-        width: 38,
-        height: 44,
-        decoration: BoxDecoration(
-          color: theme.colorScheme.primaryContainer,
-          borderRadius: BorderRadius.circular(8),
+      if (!tight) ...[
+        Container(
+          width: 38,
+          height: 44,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primaryContainer,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child:
+              Icon(icon, size: 18, color: theme.colorScheme.onPrimaryContainer),
         ),
-        child:
-            Icon(icon, size: 18, color: theme.colorScheme.onPrimaryContainer),
-      ),
-      const SizedBox(width: 8),
+        const SizedBox(width: 8),
+      ],
       Expanded(
           child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,

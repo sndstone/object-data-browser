@@ -729,7 +729,8 @@ void main() {
     await tester.tap(find.text('object-0001.bin'), buttons: kSecondaryButton);
     await tester.pumpAndSettle();
 
-    expect(controller.selectedObject?.key, 'archive/object-0001.bin');
+    expect(controller.selectedObject, isNull,
+        reason: 'Opening a menu preserves inspection');
     expect(find.text('Inspect object'), findsOneWidget);
     expect(
         find.widgetWithText(PopupMenuItem<String>, 'Download'), findsOneWidget);
@@ -762,7 +763,8 @@ void main() {
     await tester.tap(actions);
     await tester.pumpAndSettle();
 
-    expect(controller.selectedObject?.key, 'archive/object-0001.bin');
+    expect(controller.selectedObject, isNull,
+        reason: 'Opening a menu preserves inspection');
     expect(find.text('Inspect object'), findsOneWidget);
   });
 
@@ -1643,7 +1645,7 @@ void main() {
       tester
           .getSize(find.byKey(const ValueKey('workspace-navigation-rail')))
           .width,
-      126,
+      inInclusiveRange(152, 185),
     );
     debugDefaultTargetPlatformOverride = null;
   });

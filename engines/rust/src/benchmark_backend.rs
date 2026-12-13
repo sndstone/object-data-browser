@@ -1,5 +1,6 @@
 use super::*;
 use crate::benchmark_runtime::{Metrics, Payload};
+use aws_runtime::auth::PayloadSigningOverride;
 use aws_sdk_s3::config::interceptors::{
     BeforeSerializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
     FinalizerInterceptorContextRef,
@@ -36,15 +37,58 @@ impl BenchmarkBody {
     }
 }
 
-async fn body(payload: &Payload) -> Result<ByteStream, SidecarError> {
-    match payload {
-        Payload::Memory(bytes) => Ok(ByteStream::from(bytes.clone())),
-        Payload::File(path) => ByteStream::read_from()
-            .path(path)
-            .buffer_size(UPLOAD_FILE_BUFFER_BYTES)
-            .build()
-            .await
-            .map_err(|error| SidecarError::new("engine_unavailable", error.to_string())),
+pub struct MemoryPayload {
+    bytes: Bytes,
+    sha256: String,
+}
+
+impl MemoryPayload {
+    pub fn new(bytes: Bytes) -> Self {
+        let hash = ring::digest::digest(&ring::digest::SHA256, &bytes);
+        let sha256 = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Self { bytes, sha256 }
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+}
+
+struct CachedDigest(Arc<MemoryPayload>);
+impl std::fmt::Debug for CachedDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CachedDigest")
+    }
+}
+
+impl Intercept for CachedDigest {
+    fn name(&self) -> &'static str {
+        "BenchmarkPayloadDigest"
+    }
+
+    fn modify_before_signing(
+        &self,
+        context: &mut BeforeTransmitInterceptorContextMut<'_>,
+        _: &RuntimeComponents,
+        cfg: &mut ConfigBag,
+    ) -> Result<(), BoxError> {
+        // Use the SDK's precomputed hash only when the exact immutable buffer
+        // survived serialization. Leave streaming and checksum trailers alone.
+        if cfg.load::<PayloadSigningOverride>().is_none()
+            && context
+                .request()
+                .body()
+                .bytes()
+                .is_some_and(|body| std::ptr::eq(body, self.0.bytes.as_ref()))
+        {
+            cfg.interceptor_state()
+                .store_put(PayloadSigningOverride::Precomputed(self.0.sha256.clone()));
+        }
+        Ok(())
     }
 }
 
@@ -55,15 +99,28 @@ pub(super) async fn put(
     payload: &Payload,
     _: usize,
 ) -> Result<(), SidecarError> {
-    client
-        .put_object()
-        .bucket(bucket)
-        .key(key)
-        .body(body(payload).await?)
-        .send()
-        .await
-        .map(|_| ())
-        .map_err(map_sdk_error)
+    let request = client.put_object().bucket(bucket).key(key);
+    match payload {
+        Payload::Memory(data) => {
+            request
+                .body(ByteStream::from(data.bytes.clone()))
+                .customize()
+                .interceptor(CachedDigest(data.clone()))
+                .send()
+                .await
+        }
+        Payload::File(path) => {
+            let body = ByteStream::read_from()
+                .path(path)
+                .buffer_size(UPLOAD_FILE_BUFFER_BYTES)
+                .build()
+                .await
+                .map_err(|error| SidecarError::new("engine_unavailable", error.to_string()))?;
+            request.body(body).send().await
+        }
+    }
+    .map(|_| ())
+    .map_err(map_sdk_error)
 }
 
 pub(super) async fn get(
